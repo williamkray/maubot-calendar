@@ -27,7 +27,7 @@ bot:    Tomorrow (Fri 2026-12-18) you have Standup at 09:30 and Pottery at 18:00
 - The proposal card shows the weekday next to the date, the timezone, and any conflicts.
 - Confirm with 👍 (also ✅ ✔ 👌) or reply `yes`; cancel with ❌ (also 👎 🚫) or reply `no`.
 - Edits, deletes, recurring events and reminders (below), plus an optional daily agenda post.
-- Attendees/invitations are not handled. See `SPEC.md`.
+- Attendees and invitations (below).
 
 The bot responds when mentioned by name, in DMs, in threads it started or that started with a
 message addressed to it, and to replies to its own messages.
@@ -82,6 +82,43 @@ Supported repeats: daily, weekly (on given weekdays), monthly (on given days of 
 yearly, with an interval ("every 2 weeks") and either a count or an end date. Up to 3 reminders
 per event (0 minutes to 4 weeks before); they are written as display alarms (VALARM).
 
+## Attendees and invitations
+
+Ask the bot to invite people by typing their email address in the chat:
+
+```
+alice:  lunch with bob@example.com on Friday at noon
+alice:  add carol@example.com as an attendee to that
+alice:  take bob@example.com off the planning meeting
+```
+
+- Attendees are written as `ATTENDEE` lines (and you as `ORGANIZER`); **your calendar server
+  sends the invitation emails** (SOGo, for example, via implicit scheduling). The bot never sends
+  mail itself, and the card says "Your calendar server will email invitations to: ..." (or
+  "cancellations to: ..." when removing people). Servers that don't do scheduling just store
+  the attendees.
+- **Organizer:** the bot reads your address from the CalDAV server (`calendar-user-address-set`).
+  If your server doesn't provide it, set `organizer_email` (and optionally `organizer_name`) in
+  the config. Without an organizer address the bot refuses to invite anyone and tells you so.
+- **Injection guard:** an address can only be added if it appears in a message typed in the
+  current conversation by an authorized user. Addresses that appear only in event titles,
+  descriptions or other search results are refused, so a malicious invite cannot make the bot
+  email arbitrary people. Removal is not guarded. At most 20 attendees per event (counted after
+  removals). Quoted reply text (`> ...` fallback lines) does not count as typed. Pasted text from
+  an authorized user counts as typed, and so do messages from bots that have enough power level
+  to count as authorized users.
+- **Meetings organized by someone else:** the bot only changes attendees of events you organize
+  (or that have no organizer); otherwise it tells you to ask the organizer. It never removes the
+  `ORGANIZER` line, so the server can still send cancellations.
+- **Organizer check:** the bot always asks the server for your addresses. If `organizer_email`
+  isn't among them it logs a warning, and the card says "organizer address not confirmed by the
+  server" because invitations may not be sent.
+- Adding or removing attendees on a recurring event applies to the whole series (and to any
+  individually changed occurrences). Other attendees' replies (accepted/declined) are kept.
+- **Privacy:** attendee addresses are shown in the confirmation card, which everyone in the room
+  can read, and the addresses you type are sent to the LLM provider like the rest of the
+  conversation. Don't invite people from a room where their addresses shouldn't be visible.
+
 ## Daily agenda
 
 The bot can post each morning's events (all calendars) as a notice to chosen rooms:
@@ -120,6 +157,8 @@ See `base-config.yaml` for all options with comments. The essentials:
 - `caldav.url`, `username`, `password`: the CalDAV endpoint and an **app password**. `url` can be a
   calendar URL, a principal URL, or the server root; calendars are discovered automatically.
   `default_calendar` (displayname or URL slug) chooses where new events go; blank = first found.
+- `organizer_email` / `organizer_name`: your address for invitations, if the CalDAV server
+  doesn't advertise it (see Attendees).
 - `timezone`: IANA override. Blank = the calendar's own timezone, else UTC (warning logged).
 - `allowed_users` / `min_power_level`: who may use the bot (below).
 - `proposal_ttl_minutes`: unconfirmed proposals expire (default 60) and are lost on restart.
@@ -176,7 +215,7 @@ Commands require the same authorization as chatting.
 ## Privacy and security
 
 - **Privacy:** messages in the conversation, and any calendar contents the agent reads (event
-  titles, times, locations, descriptions), are sent to the configured LLM provider. The daily
+  titles, times, locations, descriptions, attendee addresses), are sent to the configured LLM provider. The daily
   agenda and `!cal agenda` do not involve the LLM and send nothing to it. If that is a
   concern, point the bot at a self-hosted model or a provider you trust.
 - **Credentials** (CalDAV password, LLM API key) are stored in the maubot instance config.
@@ -186,6 +225,9 @@ Commands require the same authorization as chatting.
   who can get the bot into a room they created can use your calendar. On a public or federated
   homeserver, turn **autojoin off** for the bot's maubot client and invite it only to rooms you
   trust, or set `min_power_level: off` and list users in `allowed_users`.
+- **Attendee injection guard:** pasted text from an authorized user counts as typed by them, and
+  bots with sufficient power level count as authorized users. Anything an authorized sender can
+  paste can therefore authorize an invitation address.
 - Pending proposals are in memory only. A user's identity is recorded in the event as
   `X-MAUBOT-CREATED-BY`.
 

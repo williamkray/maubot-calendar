@@ -75,6 +75,14 @@ caldav:
 # timezone if it advertises one, otherwise UTC (with a warning in the log).
 timezone: ''
 
+# Your own address, used as the ORGANIZER of events that have attendees. Needed
+# to invite people. Blank = ask the CalDAV server (RFC 6638 calendar-user-address-set),
+# which not every server supports; if neither works, inviting is refused with a
+# message asking you to set this. The calendar server (not the bot) sends the emails.
+organizer_email: ''
+# Display name shown to invitees (optional).
+organizer_name: ''
+
 # Daily agenda: post today's events (all calendars) to chosen rooms every morning.
 # This is plain code: no LLM is involved, so nothing is sent to the model provider.
 # Changes here take effect without restarting the plugin.

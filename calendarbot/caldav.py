@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Optional
@@ -142,6 +143,42 @@ def _href_prop(r: DavResponse, ns: str, name: str) -> Optional[str]:
     if h is not None and (h.text or "").strip():
         return h.text.strip()
     return None
+
+
+_ADDR_RE = re.compile(r"[A-Za-z0-9._%+'\-]+@[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?"
+                      r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?)+")
+
+
+def parse_user_addresses(r: Optional[DavResponse], log=None) -> list[str]:
+    """All valid mailto: addresses of C:calendar-user-address-set (RFC 6638), lowercase, without
+    the "mailto:" prefix, percent-decoded, deduplicated. Hrefs marked preferred="1" (CalendarServer
+    attribute) come first. Invalid mailto values are logged at WARNING and skipped."""
+    if r is None:
+        return []
+    el = r.props.get(_q(NS_C, "calendar-user-address-set"))
+    if el is None:
+        return []
+    pref: list[str] = []
+    rest: list[str] = []
+    for h in el.findall(_q(NS_D, "href")):
+        text = (h.text or "").strip()
+        if not text.lower().startswith("mailto:"):
+            continue
+        addr = unquote(text[7:].split("?", 1)[0]).strip().lower()
+        if not (len(addr) <= 254 and _ADDR_RE.fullmatch(addr)):
+            if log:
+                log.warning("ignoring invalid calendar-user-address %r", text[:100])
+            continue
+        bucket = pref if (h.get("preferred") or "").strip() == "1" else rest
+        if addr not in pref and addr not in rest:
+            bucket.append(addr)
+    return pref + [a for a in rest if a not in pref]
+
+
+def parse_user_address(r: Optional[DavResponse], log=None) -> Optional[str]:
+    """Preferred (else first) valid mailto: address of C:calendar-user-address-set; None if absent."""
+    addrs = parse_user_addresses(r, log)
+    return addrs[0] if addrs else None
 
 
 def _is_calendar(r: DavResponse) -> bool:
@@ -317,6 +354,33 @@ class CalDAVClient:
         if not cals:
             raise CalDAVError(f"No event calendars found at {home_url}")
         return cals
+
+    async def organizer_addresses(self) -> list[str]:
+        """The user's own email addresses from the principal's C:calendar-user-address-set
+        (RFC 6638), preferred first; [] if unavailable. Never raises."""
+        try:
+            props = [(NS_D, "current-user-principal"), (NS_C, "calendar-user-address-set")]
+            me = self._self_response(self.url, await self._propfind(self.url, 0, props))
+            if me is None:
+                return []
+            addrs = parse_user_addresses(me, self.log)
+            if addrs:
+                return addrs
+            principal = _href_prop(me, NS_D, "current-user-principal")
+            if principal is None:
+                return []
+            principal_url = self._check_origin(resolve_href(self.url, principal))
+            presp = await self._propfind(principal_url, 0, [(NS_C, "calendar-user-address-set")])
+            return parse_user_addresses(self._self_response(principal_url, presp), self.log)
+        except Exception as e:
+            if self.log:
+                self.log.warning("could not discover organizer address: %s", e)
+            return []
+
+    async def organizer_address(self) -> Optional[str]:
+        """Preferred organizer address, or None. Never raises."""
+        addrs = await self.organizer_addresses()
+        return addrs[0] if addrs else None
 
     async def query(self, cal: Calendar, start: datetime, end: datetime) -> list[tuple[str, str]]:
         _, text = await self._request(

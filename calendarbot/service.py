@@ -13,7 +13,7 @@ from urllib.parse import quote, unquote
 
 from . import ical
 from .caldav import CalDAVClient, CalDAVError, StaleEventError, resolve_href
-from .models import Calendar, EventInstance, EventRef, NewEvent, Proposal
+from .models import Attendee, Calendar, EventInstance, EventRef, NewEvent, Proposal
 from .tz import UTC, get_tz, resolve_default_tz
 
 
@@ -38,7 +38,8 @@ def calendar_slug(cal: Calendar) -> str:
 
 
 class CalDAVCalendarService:
-    def __init__(self, client: CalDAVClient, default_calendar: str, config_tz: str, log=None) -> None:
+    def __init__(self, client: CalDAVClient, default_calendar: str, config_tz: str, log=None,
+                 organizer_email: str = "", organizer_name: str = "") -> None:
         self.client = client
         self.default_name = (default_calendar or "").strip()
         self.config_tz = (config_tz or "").strip()
@@ -48,6 +49,11 @@ class CalDAVCalendarService:
         self.tz_name: str = "UTC"
         self.tz = UTC
         self.tz_source: str = "fallback"
+        self.config_organizer_email = (organizer_email or "").strip().lower()
+        self.config_organizer_name = (organizer_name or "").strip()
+        self.organizer: Optional[Attendee] = None
+        self.organizer_verified: bool = False
+        self.organizer_addresses: set[str] = set()  # all known own addresses, lowercase
         self.ready = False
         self._registry: "OrderedDict[str, tuple[EventRef, EventInstance]]" = OrderedDict()
 
@@ -78,11 +84,41 @@ class CalDAVCalendarService:
         else:
             self.tz_source = "fallback"
             self.log.warning("No usable timezone in config or calendar; using UTC")
+        self.organizer = await self._resolve_organizer()
         self._calendars = cals
         self._default = default
         self.ready = True
         self.log.info("CalDAV: %d calendar(s), default %r, timezone %s (from %s)",
                       len(cals), default.name, self.tz_name, self.tz_source)
+
+    async def _resolve_organizer(self) -> Optional[Attendee]:
+        """Always try server discovery. Config overrides it; a configured address the server
+        does not list is flagged (invitations may not be sent). Sets `organizer_verified`."""
+        found: list[str] = []
+        try:
+            fn = getattr(self.client, "organizer_addresses", None)
+            if fn is not None:
+                found = [a.strip().lower() for a in await fn() or []]
+            else:
+                addr = await self.client.organizer_address()
+                found = [addr.strip().lower()] if addr else []
+        except Exception as e:  # discovery should not raise; be safe
+            self.log.warning("organizer discovery failed: %s", e)
+        self.organizer_addresses = set(found)
+        if self.config_organizer_email:
+            self.organizer_addresses.add(self.config_organizer_email)
+            self.organizer_verified = bool(found) and self.config_organizer_email in found
+            if found and not self.organizer_verified:
+                self.log.warning(
+                    "organizer_email %s is not among the addresses the server reports for this "
+                    "account (%s); invitations may not be sent", self.config_organizer_email,
+                    ", ".join(found))
+            return Attendee(self.config_organizer_email, self.config_organizer_name)
+        if found:
+            self.organizer_verified = True
+            return Attendee(found[0], self.config_organizer_name)
+        self.organizer_verified = False
+        return None
 
     async def ensure_ready(self) -> None:
         if not self.ready:
@@ -238,6 +274,8 @@ class CalDAVCalendarService:
         now = datetime.now(timezone.utc)
         if proposal.action == "create":
             proposal.event.created_by = str(confirmed_by)
+            if proposal.event.attendees and proposal.event.organizer is None:
+                proposal.event.organizer = self.organizer
             return await self.create(proposal.event, proposal.calendar, uid=proposal.uid or None)
         target = proposal.target
         if target is None:
@@ -254,7 +292,8 @@ class CalDAVCalendarService:
             if proposal.action == "update":
                 if proposal.changes is None:
                     raise CalDAVError("update proposal has no changes")
-                new_ics = ical.update_event(ics, target.uid, proposal.changes, now)
+                new_ics = ical.update_event(ics, target.uid, proposal.changes, now,
+                                            organizer=self.organizer)
             elif proposal.action == "delete":
                 new_ics = ical.add_exdate(ics, target.uid, target.occurrence, now)
             else:

@@ -32,7 +32,7 @@ PROPOSAL_MARK = "org.jobmachine.calendaragent.proposal"
 CONFIG_KEYS = ["name", "allowed_users", "min_power_level", "reply_in_thread", "max_words",
                "max_context_messages", "max_tool_rounds", "proposal_ttl_minutes",
                "default_backend", "backends", "caldav", "timezone", "system_prompt_extra",
-               "daily_agenda"]
+               "daily_agenda", "organizer_email", "organizer_name"]
 
 NOT_READY = "I'm not configured yet or still starting up. Please try again in a moment."
 MAX_REFUSED = 1000
@@ -119,7 +119,9 @@ class CalendarBot(Plugin):
         client = CalDAVClient(self.http, cd.get("url", ""), cd.get("username", ""),
                               cd.get("password", ""), log=self.log)
         service = CalDAVCalendarService(client, cd.get("default_calendar", "") or "",
-                                        self.config["timezone"] or "", self.log)
+                                        self.config["timezone"] or "", self.log,
+                                        organizer_email=self.config["organizer_email"] or "",
+                                        organizer_name=self.config["organizer_name"] or "")
         try:
             await service.refresh()
         except Exception as e:
@@ -302,6 +304,11 @@ class CalendarBot(Plugin):
             try:
                 if not e.content.msgtype.is_text:
                     continue
+                # maubot only trims reply fallbacks in client.get_event(); the incoming event
+                # and thread events keep the quoted "> <@someone> ..." lines. Trim them all.
+                trim = getattr(e.content, "trim_reply_fallback", None)
+                if callable(trim):
+                    trim()
                 text = e.content.body
             except (KeyError, AttributeError):
                 continue
@@ -344,7 +351,8 @@ class CalendarBot(Plugin):
             self.log.warning("could not edit card %s: %s", p.card_event_id, e)
 
     async def _finish_card(self, p: Pending, status: str) -> None:
-        plain, html = render_card_final(p.proposal, status, self.service.tz_name)
+        plain, html = render_card_final(p.proposal, status, self.service.tz_name,
+                                         self.service.organizer, self.service.organizer_verified)
         await self._edit_card(p, plain, html)
 
     async def _sweep_expired(self) -> None:
@@ -423,7 +431,8 @@ class CalendarBot(Plugin):
         thread_root = (root or evt.event_id) if self.config["reply_in_thread"] else None
 
         async def on_propose(proposal: Proposal) -> str:
-            plain, html = render_card(proposal, self.service.tz_name)
+            plain, html = render_card(proposal, self.service.tz_name, self.service.organizer,
+                                     self.service.organizer_verified)
             content = self._notice(plain, html)
             content[PROPOSAL_MARK] = True
             card_id = await self._say(evt, content)

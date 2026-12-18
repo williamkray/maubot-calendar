@@ -4,7 +4,7 @@ import pytest
 
 from calendarbot.caldav import CalDAVError, StaleEventError
 from calendarbot import ical
-from calendarbot.models import Calendar, EventChanges, EventRef, NewEvent, Proposal
+from calendarbot.models import Attendee, Calendar, EventChanges, EventRef, NewEvent, Proposal
 from calendarbot.service import REGISTRY_SIZE, CalDAVCalendarService, event_id
 from calendarbot.tz import get_tz
 
@@ -419,3 +419,95 @@ async def test_weak_etag_unchanged_body_deletes():
     p.etag, p.ics_hash = None, ical.ics_digest(RECUR_ICS)
     await s.apply(p, "@w:x")
     assert c.deletes == [(HREF, None)]
+
+
+# ------------------------------------------------------------------ v0.3: organizer
+
+class OrgClient(FakeClient):
+    def __init__(self, *a, addr=None, **kw):
+        super().__init__(*a, **kw)
+        self.addr = addr
+
+    async def organizer_address(self):
+        return self.addr
+
+
+async def test_organizer_config_overrides_discovery():
+    s = CalDAVCalendarService(OrgClient([PERS], addr="srv@x.org"), "", "", None,
+                              organizer_email=" Me@Example.COM ", organizer_name="Me")
+    await s.refresh()
+    assert s.organizer == Attendee("me@example.com", "Me")
+
+
+async def test_organizer_discovered_or_none():
+    s = CalDAVCalendarService(OrgClient([PERS], addr="Srv@X.org"), "", "", None)
+    await s.refresh()
+    assert s.organizer == Attendee("srv@x.org", "")
+    s = CalDAVCalendarService(OrgClient([PERS], addr=None), "", "", None)
+    await s.refresh()
+    assert s.organizer is None
+    s = svc(FakeClient([PERS]))  # client without organizer_address at all
+    await s.refresh()
+    assert s.organizer is None
+
+
+async def test_apply_create_with_attendees_writes_organizer():
+    c = OrgClient([PERS])
+    s = CalDAVCalendarService(c, "", "", None, organizer_email="me@x.org")
+    await s.refresh()
+    ev = NewEvent("T", datetime(2026, 12, 22, 9, tzinfo=DEN), datetime(2026, 12, 22, 10, tzinfo=DEN),
+                  tzid="America/Denver", attendees=[Attendee("b@x.org")])
+    await s.apply(Proposal(event=ev, calendar=PERS, uid="u1"), "@a:x")
+    ics = c.puts[0][2].replace("\r\n ", "")
+    assert "ORGANIZER:mailto:me@x.org" in ics and "mailto:b@x.org" in ics
+
+
+class OrgsClient(FakeClient):
+    def __init__(self, *a, addrs=(), **kw):
+        super().__init__(*a, **kw)
+        self.addrs = list(addrs)
+
+    async def organizer_addresses(self):
+        return self.addrs
+
+
+async def test_organizer_verified_flag_and_warning():
+    class Log:
+        def __init__(self):
+            self.warnings = []
+
+        def warning(self, m, *a):
+            self.warnings.append(m % a)
+
+        def info(self, *a):
+            pass
+
+        debug = info
+    # discovered -> verified
+    s = CalDAVCalendarService(OrgsClient([PERS], addrs=["srv@x.org"]), "", "", None)
+    await s.refresh()
+    assert s.organizer.email == "srv@x.org" and s.organizer_verified is True
+    # configured and listed
+    s = CalDAVCalendarService(OrgsClient([PERS], addrs=["a@x.org", "me@x.org"]), "", "", None,
+                              organizer_email="ME@x.org")
+    await s.refresh()
+    assert s.organizer_verified is True
+    # configured, server lists others -> warning, still used
+    log = Log()
+    s = CalDAVCalendarService(OrgsClient([PERS], addrs=["a@x.org"]), "", "", log,
+                              organizer_email="me@x.org")
+    await s.refresh()
+    assert s.organizer.email == "me@x.org" and s.organizer_verified is False
+    assert any("invitations may not be sent" in w for w in log.warnings)
+    # configured, nothing discovered -> unverified, no warning
+    log = Log()
+    s = CalDAVCalendarService(OrgsClient([PERS], addrs=[]), "", "", log, organizer_email="me@x.org")
+    await s.refresh()
+    assert s.organizer_verified is False and not log.warnings
+
+
+async def test_organizer_addresses_set_includes_all_and_config():
+    s = CalDAVCalendarService(OrgsClient([PERS], addrs=["A@x.org", "b@x.org"]), "", "", None,
+                              organizer_email="me@x.org")
+    await s.refresh()
+    assert s.organizer_addresses == {"a@x.org", "b@x.org", "me@x.org"}

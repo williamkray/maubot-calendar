@@ -1356,3 +1356,178 @@ def test_until_before_slot_unchanged_no_extra_occurrence():
     out = ical.update_event(_until_series("20261210T150000Z"), "z", H1, LATER)  # 08:00 local
     assert _until_of(out) == "20261210T150000Z"
     assert _last_day(out).date() == date(2026, 12, 9)
+
+
+# ------------------------------------------------------------------ v0.3: attendees
+
+from calendarbot.models import Attendee  # noqa: E402
+
+ME = Attendee("me@example.com", "Me")
+
+
+def att_event(attendees, organizer=ME, **kw):
+    return NewEvent("Sync", datetime(2026, 12, 22, 9, tzinfo=DEN),
+                    datetime(2026, 12, 22, 10, tzinfo=DEN), tzid="America/Denver",
+                    attendees=attendees, organizer=organizer, **kw)
+
+
+def test_build_event_writes_organizer_and_attendees_and_roundtrips():
+    ics = ical.build_event(att_event([Attendee("Bob@Example.com", "Bob"), Attendee("c@x.org")]),
+                           "u1", datetime(2026, 12, 1, tzinfo=UTC))
+    lines = lines_of(ics)
+    assert "ORGANIZER;CN=Me:mailto:me@example.com" in lines
+    assert ("ATTENDEE;CN=Bob;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:"
+            "mailto:bob@example.com") in lines
+    assert ("ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:c@x.org") in lines
+    (inst,) = parse(ics, DEN)
+    assert inst.attendees == ["bob@example.com", "c@x.org"]
+
+
+def test_build_event_without_attendees_or_organizer_has_none():
+    ics = ical.build_event(att_event([]), "u1", datetime(2026, 12, 1, tzinfo=UTC))
+    assert "ORGANIZER" not in ics and "ATTENDEE" not in ics
+    ics = ical.build_event(att_event([Attendee("a@b.co")], organizer=None), "u1",
+                           datetime(2026, 12, 1, tzinfo=UTC))
+    assert "ATTENDEE" not in ics
+
+
+def test_build_event_dedups_attendees_case_insensitively():
+    ics = ical.build_event(att_event([Attendee("a@b.co"), Attendee("A@B.CO")]), "u1",
+                           datetime(2026, 12, 1, tzinfo=UTC))
+    assert ics.count("ATTENDEE") == 1
+
+
+@pytest.mark.parametrize("name,expect", [
+    ("Smith, Bob", ';CN="Smith, Bob"'),
+    ('Bo"b', ";CN=Bob"),
+    ('A:B;C', ';CN="A:B;C"'),
+    ('"Quoted, Name"', ';CN="Quoted, Name"'),
+    ("", ""),
+    ("Line\nBreak", ";CN=Line Break"),
+])
+def test_cn_escaping(name, expect):
+    assert ical.attendee_line(Attendee("x@y.zz", name)).startswith("ATTENDEE" + expect)
+    ics = ical.build_event(att_event([Attendee("x@y.zz", name)]), "u1",
+                           datetime(2026, 12, 1, tzinfo=UTC))
+    assert len([ln for ln in lines_of(ics) if ln.startswith("ATTENDEE")]) == 1
+    (inst,) = parse(ics, DEN)
+    assert inst.attendees == ["x@y.zz"]
+
+
+ATT_BASE = (
+    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+    "BEGIN:VEVENT\r\nUID:a-1\r\nDTSTAMP:20261201T000000Z\r\n"
+    "DTSTART:20261221T090000Z\r\nDTEND:20261221T100000Z\r\nSUMMARY:Plan\r\n"
+    "{extra}"
+    "BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:x\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n"
+    "END:VEVENT\r\n{more}END:VCALENDAR\r\n")
+
+
+def att_ics(extra="", more=""):
+    return ATT_BASE.format(extra=extra, more=more)
+
+
+def upd(ics, **kw):
+    return ical.update_event(ics, "a-1", EventChanges(**kw), LATER, organizer=ME)
+
+
+def attendee_lines(ics):
+    return [ln for ln in lines_of(ics) if ln.startswith("ATTENDEE")]
+
+
+def test_update_adds_organizer_and_attendee_on_first_add():
+    out = upd(att_ics(), add_attendees=[Attendee("Bob@Example.com", "Bob")])
+    lines = lines_of(out)
+    assert "ORGANIZER;CN=Me:mailto:me@example.com" in lines
+    assert attendee_lines(out) == [
+        "ATTENDEE;CN=Bob;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:bob@example.com"]
+    assert lines.index("BEGIN:VALARM") > lines.index("ORGANIZER;CN=Me:mailto:me@example.com")
+    assert "SEQUENCE:1" in lines
+    assert parse(out)[0].attendees == ["bob@example.com"]
+
+
+def test_update_add_dedups_case_insensitively_and_preserves_existing_params():
+    base = att_ics("ORGANIZER;CN=Alice:mailto:alice@example.com\r\n"
+                   "ATTENDEE;CN=Bob;PARTSTAT=ACCEPTED;X-NUM-GUESTS=0:mailto:Bob@Example.com\r\n")
+    out = upd(base, add_attendees=[Attendee("bob@example.com", "Bob2"), Attendee("c@x.org"),
+                                   Attendee("C@X.ORG")])
+    al = attendee_lines(out)
+    assert al[0] == "ATTENDEE;CN=Bob;PARTSTAT=ACCEPTED;X-NUM-GUESTS=0:mailto:Bob@Example.com"
+    assert len(al) == 2 and al[1].endswith("mailto:c@x.org")
+    assert "ORGANIZER;CN=Alice:mailto:alice@example.com" in lines_of(out)  # not replaced
+    assert out.count("ORGANIZER") == 1
+
+
+def test_update_remove_attendee_keeps_others_and_organizer():
+    base = att_ics("ORGANIZER:mailto:me@example.com\r\n"
+                   "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.com\r\n"
+                   "ATTENDEE;PARTSTAT=TENTATIVE:mailto:c@x.org\r\n")
+    out = upd(base, remove_attendees=["BOB@example.com"])
+    assert attendee_lines(out) == ["ATTENDEE;PARTSTAT=TENTATIVE:mailto:c@x.org"]
+    assert "ORGANIZER:mailto:me@example.com" in lines_of(out)
+
+
+def test_update_never_removes_organizer():
+    base = att_ics("ORGANIZER:mailto:me@example.com\r\nATTENDEE:mailto:bob@example.com\r\n")
+    out = upd(base, remove_attendees=["bob@example.com"])
+    assert "ORGANIZER:mailto:me@example.com" in lines_of(out) and "ATTENDEE" not in out
+    assert "BEGIN:VALARM" in out  # untouched
+    # someone else's organizer stays
+    base = att_ics("ORGANIZER:mailto:alice@example.com\r\nATTENDEE:mailto:bob@example.com\r\n")
+    out = upd(base, remove_attendees=["bob@example.com"])
+    assert "ORGANIZER:mailto:alice@example.com" in lines_of(out) and "ATTENDEE" not in out
+    # still has attendees -> organizer stays
+    base = att_ics("ORGANIZER:mailto:me@example.com\r\nATTENDEE:mailto:bob@example.com\r\n"
+                   "ATTENDEE:mailto:c@x.org\r\n")
+    assert "ORGANIZER" in upd(base, remove_attendees=["bob@example.com"])
+
+
+def test_update_attendees_without_organizer_raises():
+    with pytest.raises(ValueError):
+        ical.update_event(att_ics(), "a-1", EventChanges(add_attendees=[Attendee("b@x.org")]),
+                          LATER)
+
+
+def test_update_attendees_applies_to_overrides_too():
+    more = ("BEGIN:VEVENT\r\nUID:a-1\r\nRECURRENCE-ID:20261228T090000Z\r\n"
+            "DTSTART:20261228T110000Z\r\nDTEND:20261228T120000Z\r\nSUMMARY:Plan (moved)\r\n"
+            "ATTENDEE;PARTSTAT=ACCEPTED:mailto:old@x.org\r\nEND:VEVENT\r\n")
+    base = att_ics("RRULE:FREQ=WEEKLY;BYDAY=MO\r\nORGANIZER:mailto:me@example.com\r\n"
+                   "ATTENDEE:mailto:old@x.org\r\n", more)
+    out = upd(base, add_attendees=[Attendee("bob@example.com")], remove_attendees=["old@x.org"])
+    flat = "\n".join(lines_of(out))
+    assert flat.count("mailto:bob@example.com") == 2
+    assert "old@x.org" not in flat
+    # the override gained an ORGANIZER of its own
+    assert len([x for x in flat.split("\n") if x.startswith("ORGANIZER")]) == 2
+
+
+def test_attendee_only_update_on_recurring_master_leaves_times_alone():
+    base = att_ics("RRULE:FREQ=WEEKLY;BYDAY=MO\r\n")
+    out = upd(base, add_attendees=[Attendee("bob@example.com")])
+    for needle in ("DTSTART:20261221T090000Z", "DTEND:20261221T100000Z", "RRULE:FREQ=WEEKLY;BYDAY=MO"):
+        assert needle in lines_of(out)
+
+
+def test_attendee_emails_helper():
+    base = att_ics("ATTENDEE:mailto:A@x.org\r\nATTENDEE;CN=B:mailto:b@x.org\r\n")
+    assert ical.attendee_emails(base, "a-1") == ["a@x.org", "b@x.org"]
+
+
+def test_parse_events_override_falls_back_to_master_attendees():
+    more = ("BEGIN:VEVENT\r\nUID:a-1\r\nRECURRENCE-ID:20261228T090000Z\r\n"
+            "DTSTART:20261228T110000Z\r\nDTEND:20261228T120000Z\r\nSUMMARY:moved\r\nEND:VEVENT\r\n")
+    base = att_ics("RRULE:FREQ=WEEKLY;BYDAY=MO\r\nATTENDEE:mailto:bob@x.org\r\n", more)
+    res = ical.parse_events(base, UTC, *W((2026, 12, 20), (2027, 1, 5)))
+    assert res and all(r.attendees == ["bob@x.org"] for r in res)
+
+
+def test_organizer_emails():
+    more = ("BEGIN:VEVENT\r\nUID:a-1\r\nRECURRENCE-ID:20261228T090000Z\r\n"
+            "DTSTART:20261228T110000Z\r\nDTEND:20261228T120000Z\r\nSUMMARY:x\r\n"
+            "ORGANIZER;CN=Al:mailto:Other%40Corp.com\r\nEND:VEVENT\r\n")
+    base = att_ics("RRULE:FREQ=WEEKLY;BYDAY=MO\r\nORGANIZER:MAILTO:Me@Example.com\r\n", more)
+    assert ical.organizer_emails(base, "a-1") == ["me@example.com", "other@corp.com"]
+    assert ical.organizer_emails(att_ics(), "a-1") == []
+    with pytest.raises(ValueError):
+        ical.organizer_emails(att_ics(), "nope")

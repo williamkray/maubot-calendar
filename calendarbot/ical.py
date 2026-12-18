@@ -5,6 +5,7 @@ from __future__ import annotations
 import calendar as _calendar
 import hashlib
 import re
+from urllib.parse import unquote
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, tzinfo
 from typing import Optional
@@ -12,7 +13,7 @@ from typing import Optional
 from dateutil.rrule import DAILY, HOURLY, MINUTELY, SECONDLY, WEEKLY, rrulestr, rruleset
 from dateutil.tz import tzutc
 
-from .models import EventInstance, NewEvent
+from .models import Attendee, EventInstance, NewEvent
 from .tz import UTC, get_tz
 
 PRODID = "-//maubot-calendar//Calendar Agent//EN"
@@ -173,6 +174,31 @@ def _trigger(minutes: int) -> str:
     return f"-PT{minutes}M"
 
 
+def _clean_email(email: str) -> str:
+    return re.sub(r"[\s\x00-\x1f\x7f\"<>;,:]", "", (email or "")).lower()
+
+
+def _cn_param(name: str) -> str:
+    """`;CN=...` parameter text ("" for an empty name). Double quotes and control characters are
+    stripped; a value containing : ; or , is wrapped in quotes (RFC 5545 3.2)."""
+    name = _CONTROL_RE.sub("", (name or "").replace("\r", " ").replace("\n", " ")).replace('"', "")
+    name = name.strip()
+    if not name:
+        return ""
+    if any(c in name for c in ":;,"):
+        name = f'"{name}"'
+    return f";CN={name}"
+
+
+def organizer_line(org: Attendee) -> str:
+    return f"ORGANIZER{_cn_param(org.name)}:mailto:{_clean_email(org.email)}"
+
+
+def attendee_line(att: Attendee) -> str:
+    return (f"ATTENDEE{_cn_param(att.name)};ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;"
+            f"RSVP=TRUE:mailto:{_clean_email(att.email)}")
+
+
 def build_event(ev: NewEvent, uid: str, dtstamp: datetime) -> str:
     """Full VCALENDAR text (CRLF line endings, folded) with optional VTIMEZONE + one VEVENT:
     UID, DTSTAMP/CREATED (UTC Z), DTSTART/DTEND (TZID=... local, or VALUE=DATE for
@@ -213,6 +239,14 @@ def build_event(ev: NewEvent, uid: str, dtstamp: datetime) -> str:
         if rule.upper().startswith("RRULE:"):
             rule = rule[6:]
         lines.append(f"RRULE:{rule}")
+    if ev.attendees and ev.organizer is not None:
+        lines.append(organizer_line(ev.organizer))
+        seen = {_clean_email(ev.organizer.email)}
+        for att in ev.attendees:
+            key = _clean_email(att.email)
+            if key and key not in seen:
+                seen.add(key)
+                lines.append(attendee_line(att))
     for minutes in ev.reminders:
         if isinstance(minutes, bool) or not isinstance(minutes, int) or minutes < 0:
             continue
@@ -424,6 +458,14 @@ class _Ev:
     exdates: list = field(default_factory=list)   # list of (value, is_date)
     rid: Optional[tuple] = None                   # (value, is_date)
     cancelled: bool = False
+    attendees: list = field(default_factory=list)  # emails
+
+
+def _mailto_email(value: str) -> str:
+    v = (value or "").strip()
+    if v.lower().startswith("mailto:"):
+        v = v[7:]
+    return v.split("?", 1)[0].strip().lower()
 
 
 def _as_dt(x, default_tz: tzinfo) -> datetime:
@@ -480,6 +522,7 @@ def _read_event(props: list[Prop], vtz: dict[str, str], default_tz: tzinfo,
         rrule=rr[2].strip() if rr and rr[2].strip() else None,
         exdates=exdates, rid=rid,
         cancelled=bool(status and status[2].strip().upper() == "CANCELLED"),
+        attendees=[e for e in (_mailto_email(p[2]) for p in props if p[0] == "ATTENDEE") if e],
     )
 
 
@@ -582,6 +625,7 @@ def _parse_events(ics, default_tz, ws, we, href, calendar) -> list[EventInstance
     budget = [_MAX_TOTAL_ITERATIONS]
 
     master_rrule = {m.uid: m.rrule for m in masters if m.rrule}
+    master_attendees = {m.uid: m.attendees for m in masters}
 
     def emit(ev: _Ev, start, end, recurring: bool, override: bool = False) -> None:
         uid = "" if ev.uid.startswith("__no_uid_") else ev.uid
@@ -590,7 +634,8 @@ def _parse_events(ics, default_tz, ws, we, href, calendar) -> list[EventInstance
             uid=uid, summary=ev.summary, start=start, end=end, all_day=ev.all_day,
             location=ev.location, description=ev.description, recurring=recurring,
             href=href, calendar=calendar, rrule=rule,
-            recurrence_id=ev.rid[0] if override and ev.rid else start, override=override))
+            recurrence_id=ev.rid[0] if override and ev.rid else start, override=override,
+            attendees=list(ev.attendees or master_attendees.get(ev.uid, []))))
 
     def in_window(start, end) -> bool:
         return _overlaps(_as_dt(start, default_tz), _as_dt(end, default_tz), ws, we)
@@ -1039,7 +1084,68 @@ def _owner(root: _Block, ev: _Block) -> _Block:
     return root
 
 
-def update_event(ics: str, uid: str, changes, dtstamp: datetime) -> str:
+def _attendee_blocks(root: _Block, uid: str) -> list[_Block]:
+    want = uid.strip()
+    return [ev for _p, ev in _walk_vevents(root)
+            if _text([p for _i, _l, p in _own(ev)], "UID").strip() == want]
+
+
+def _insert_prop(ev: _Block, line: str) -> None:
+    """Insert a property line before the first nested component (or at the end)."""
+    idx = next((i for i, c in enumerate(ev.children) if isinstance(c, _Block)), len(ev.children))
+    ev.children.insert(idx, line)
+
+
+def attendee_emails(ics: str, uid: str) -> list[str]:
+    """ATTENDEE emails (lowercase) of the master VEVENT with this UID. ValueError if not found."""
+    root = _parse_tree(ics)
+    ev = _find_master(root, uid)
+    return [e for e in (_mailto_email(p[2]) for _i, _l, p in _own(ev) if p[0] == "ATTENDEE") if e]
+
+
+def organizer_emails(ics: str, uid: str) -> list[str]:
+    """Distinct ORGANIZER addresses (lowercase, "mailto:" stripped, percent-decoded) on the master
+    and every override of this UID. Empty if there is none. ValueError if the master is absent."""
+    root = _parse_tree(ics)
+    _find_master(root, uid)
+    out: list[str] = []
+    for block in _attendee_blocks(root, uid):
+        for _i, _l, p in _own(block):
+            if p[0] == "ORGANIZER":
+                e = unquote(_mailto_email(p[2])).strip().lower()
+                if e and e not in out:
+                    out.append(e)
+    return out
+
+
+def _apply_attendees(ev: _Block, add: list, remove: set, organizer: Optional[Attendee]) -> bool:
+    """Add/remove ATTENDEE lines on one VEVENT; returns True if anything changed."""
+    own = _own(ev)
+    existing = {}
+    for i, _l, p in own:
+        if p[0] == "ATTENDEE":
+            existing[i] = _mailto_email(p[2])
+    changed = False
+    for i in sorted((i for i, e in existing.items() if e in remove), reverse=True):
+        del ev.children[i]
+        changed = True
+    have = {e for i, e in existing.items() if e not in remove}
+    added = False
+    for att in add:
+        key = _clean_email(att.email)
+        if not key or key in have:
+            continue
+        have.add(key)
+        _insert_prop(ev, attendee_line(att))
+        added = changed = True
+    org = next((p for _i, _l, p in _own(ev) if p[0] == "ORGANIZER"), None)
+    if added and org is None and organizer is not None:
+        _insert_prop(ev, organizer_line(organizer))
+    return changed
+
+
+def update_event(ics: str, uid: str, changes, dtstamp: datetime,
+                 organizer: Optional[Attendee] = None) -> str:
     """Apply models.EventChanges to the MASTER VEVENT (no RECURRENCE-ID) with this UID and return
     the new VCALENDAR text. Preserve every other line and component verbatim (attendees, VALARMs,
     X- props, other VEVENTs/overrides, unknown params). Rewrites only the changed properties
@@ -1052,7 +1158,13 @@ def update_event(ics: str, uid: str, changes, dtstamp: datetime) -> str:
     Notes: a tzid-only change relabels the wall-clock time in the new zone (same local time,
     new zone). Timed->all-day without an end spans ceil(duration in days) days (min 1);
     all-day->timed without a start uses 09:00 and, without an end, one hour; with no tzid
-    (and none on the original) the result is written in UTC."""
+    (and none on the original) the result is written in UTC.
+
+    Attendees (v0.3): changes.add_attendees are appended (deduplicated case-insensitively),
+    changes.remove_attendees matched by email, on the master AND every override of this UID.
+    ORGANIZER (from `organizer`) is added when the first attendee is added and none exists; it is
+    never removed (even when the last attendee is). Other attendee lines
+    keep all params verbatim. Adding attendees with no `organizer` raises ValueError."""
     root = _parse_tree(ics)
     ev = _find_master(root, uid)
     vcal = _owner(root, ev)
@@ -1068,6 +1180,14 @@ def update_event(ics: str, uid: str, changes, dtstamp: datetime) -> str:
 
     _update_times(root, vcal, ev, own_props, vtz_map, changes, dtstamp)
     _bump(ev, dtstamp)
+    add = list(getattr(changes, "add_attendees", None) or [])
+    remove = {_clean_email(e) for e in (getattr(changes, "remove_attendees", None) or [])}
+    if add or remove:
+        if add and organizer is None:
+            raise ValueError("no organizer address known; cannot add attendees")
+        for block in _attendee_blocks(root, uid):
+            if _apply_attendees(block, add, remove, organizer) and block is not ev:
+                _bump(block, dtstamp)
     return _render(root)
 
 

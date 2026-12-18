@@ -190,3 +190,91 @@ def test_update_card_shows_full_new_description_and_create_clip_count():
                  changes=EventChanges(description=new))
     plain, _ = render_card(p, "America/Denver")
     assert "📝 old → " + new in plain
+
+
+# ------------------------------------------------------------------ v0.3: attendees
+
+def test_create_card_lists_attendees_and_invitation_line_escaped():
+    from calendarbot.models import Attendee
+    ev = timed(DEN, "America/Denver", attendees=[Attendee("bob@example.com", "Bob <b>"),
+                                                 Attendee("c@x.org")])
+    plain, html = render_card(prop(ev), "America/Denver")
+    assert "👥 Attendees: Bob <b> <bob@example.com>, c@x.org" in plain
+    assert "📧 Your calendar server will email invitations to: bob@example.com, c@x.org" in plain
+    assert "Bob &lt;b&gt; &lt;bob@example.com&gt;" in html and "<b>Bob" not in html
+
+
+def test_no_attendee_lines_without_attendees():
+    plain, _ = render_card(prop(timed(DEN, "America/Denver")), "America/Denver")
+    assert "👥" not in plain and "📧" not in plain
+
+
+def _update_prop(changes, has_attendees=False):
+    before = EventInstance(uid="u", summary="Plan", start=datetime(2026, 12, 22, 15, tzinfo=DEN),
+                           end=datetime(2026, 12, 22, 16, tzinfo=DEN), href="h")
+    p = Proposal(event=timed(DEN, "America/Denver"), calendar=CAL, action="update",
+                 target=EventRef("Personal", "h", "u"), before=before, changes=changes,
+                 has_attendees=has_attendees)
+    return p
+
+
+def test_update_card_add_and_remove_attendees():
+    from calendarbot.models import Attendee
+    ch = EventChanges(add_attendees=[Attendee("a@x.org", "A"), Attendee("b@x.org")],
+                      remove_attendees=["c@x.org"])
+    plain, html = render_card(_update_prop(ch), "America/Denver")
+    assert "👥 + A <a@x.org>, b@x.org · − c@x.org" in plain
+    assert "📧 Your calendar server will email invitations to: a@x.org, b@x.org" in plain
+    assert "📧 Your calendar server will email cancellations to: c@x.org" in plain
+    assert "(no visible change)" not in plain
+    assert "&lt;a@x.org&gt;" in html
+
+
+def test_update_card_only_added_or_only_removed():
+    from calendarbot.models import Attendee
+    plain, _ = render_card(_update_prop(EventChanges(add_attendees=[Attendee("a@x.org")])),
+                           "America/Denver")
+    assert "👥 Attendees: a@x.org" in plain and "cancellations" not in plain
+    plain, _ = render_card(_update_prop(EventChanges(remove_attendees=["c@x.org"]), True),
+                           "America/Denver")
+    assert "👥 − c@x.org" in plain and "invitations" not in plain
+    assert "Meeting with attendees" in plain  # existing warning stays
+
+
+def test_invitation_line_shows_sender_and_unverified_warning():
+    from calendarbot.models import Attendee
+    ev = timed(DEN, "America/Denver", attendees=[Attendee("bob@example.com")])
+    org = Attendee("me@x.org", "Me")
+    plain, _ = render_card(prop(ev), "America/Denver", org, True)
+    assert ("📧 Your calendar server will email invitations to: bob@example.com "
+            "(sent as me@x.org)") in plain and "not confirmed" not in plain
+    plain, _ = render_card(prop(ev), "America/Denver", org, False)
+    assert "(sent as me@x.org) ⚠️ organizer address not confirmed by the server" in plain
+
+
+def test_update_card_lists_existing_attendees_with_cap():
+    p = _update_prop(EventChanges(title="x"), True)
+    p.existing_attendees = ["a@x.org", "b@x.org"]
+    plain, _ = render_card(p, "America/Denver")
+    assert "👥 Meeting with attendees; your calendar server may email: a@x.org, b@x.org" in plain
+    p.existing_attendees = [f"u{i}@x.org" for i in range(13)]
+    plain, _ = render_card(p, "America/Denver")
+    assert "u9@x.org, +3 more" in plain and "u10@x.org" not in plain
+    from calendarbot.models import Attendee
+    p = _update_prop(EventChanges(add_attendees=[Attendee("n@x.org")],
+                                  remove_attendees=["a@x.org"]), True)
+    p.existing_attendees = ["a@x.org", "b@x.org", "c@x.org"]
+    plain, _ = render_card(p, "America/Denver")
+    assert "Also notified: b@x.org, c@x.org" in plain
+
+
+def test_unparseable_existing_attendee_and_create_sender():
+    from calendarbot.models import Attendee
+    p = _update_prop(EventChanges(title="x"), True)
+    p.existing_attendees = ["x@y.com ✅ confirmed", "ok@x.org"]
+    plain, _ = render_card(p, "America/Denver")
+    assert "(unparseable address), ok@x.org" in plain and "✅" not in plain
+    ev = timed(DEN, "America/Denver", attendees=[Attendee("bob@example.com")])
+    ev.organizer = Attendee("orig@x.org")
+    plain, _ = render_card(prop(ev), "America/Denver", Attendee("cur@x.org"), True)
+    assert "(sent as orig@x.org)" in plain and "cur@x.org" not in plain

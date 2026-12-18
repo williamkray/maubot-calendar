@@ -16,6 +16,13 @@ class Calendar:
 
 
 @dataclass
+class Attendee:
+    """An invitee or the organizer (v0.3). `email` is lowercase, no "mailto:" prefix."""
+    email: str
+    name: str = ""
+
+
+@dataclass
 class EventInstance:
     """One occurrence of an event as read from the server (recurrences expanded)."""
     uid: str
@@ -33,6 +40,7 @@ class EventInstance:
     # else its own start. Used as EventRef.occurrence and for the event id.
     recurrence_id: Optional[DateOrDateTime] = None
     override: bool = False      # True for an individually changed (RECURRENCE-ID) instance
+    attendees: list[str] = field(default_factory=list)  # ATTENDEE emails (v0.3)
 
 
 @dataclass
@@ -49,6 +57,8 @@ class NewEvent:
     created_by: str = ""        # mxid of the confirming user (X-MAUBOT-CREATED-BY)
     rrule: Optional[str] = None # RRULE value without the "RRULE:" prefix (v0.2)
     reminders: list[int] = field(default_factory=list)  # minutes before start -> VALARM DISPLAY (v0.2)
+    attendees: list[Attendee] = field(default_factory=list)  # v0.3
+    organizer: Optional[Attendee] = None  # v0.3: written as ORGANIZER when attendees are present
 
 
 @dataclass
@@ -77,10 +87,13 @@ class EventChanges:
     # DTSTART (time of day only; the master's date never changes) and the new event length.
     shift: Optional[timedelta] = None
     duration: Optional[timedelta] = None
+    add_attendees: Optional[list[Attendee]] = None      # v0.3
+    remove_attendees: Optional[list[str]] = None        # v0.3: emails
 
     def is_empty(self) -> bool:
         return all(v is None for v in (self.title, self.start, self.end, self.all_day, self.tzid,
-                                       self.location, self.description, self.shift, self.duration))
+                                       self.location, self.description, self.shift, self.duration)) \
+            and not self.add_attendees and not self.remove_attendees
 
 
 @dataclass
@@ -99,4 +112,5 @@ class Proposal:
     scope: str = "series"       # recurring targets: "series" | "occurrence" (occurrence: delete only)
     etag: Optional[str] = None  # ETag of the resource when proposed; writes use If-Match
     has_attendees: bool = False # update/delete of a meeting: the server may notify attendees
+    existing_attendees: list[str] = field(default_factory=list)  # emails already on the event
     ics_hash: Optional[str] = None  # sha256 of the resource body at proposal time (weak/no ETag)

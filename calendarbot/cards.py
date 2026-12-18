@@ -133,6 +133,51 @@ def _clip(text: str) -> str:
     return text
 
 
+def _who(a) -> str:
+    return f"{a.name} <{a.email}>" if getattr(a, "name", "") else a.email
+
+
+MAX_LISTED = 10
+
+
+def _safe_email(e: str) -> str:
+    """Values from the stored event are untrusted: show only well-formed addresses."""
+    from .agent import EMAIL_RE  # late import (agent imports this module)
+    return e if len(e) <= 254 and EMAIL_RE.fullmatch(e) else "(unparseable address)"
+
+
+def _email_list(emails: list[str]) -> str:
+    out = ", ".join(_safe_email(e) for e in emails[:MAX_LISTED])
+    return out + (f", +{len(emails) - MAX_LISTED} more" if len(emails) > MAX_LISTED else "")
+
+
+def _attendee_lines(added: list, removed: list[str], organizer=None,
+                    verified: bool = True) -> list[str]:
+    """Card lines for attendee changes; `added` are models.Attendee, `removed` emails.
+    `organizer` (models.Attendee) is shown as the sender of the invitations."""
+    lines: list[str] = []
+    if added and not removed:
+        lines.append("👥 Attendees: " + ", ".join(_who(a) for a in added))
+    elif added or removed:
+        parts = []
+        if added:
+            parts.append("+ " + ", ".join(_who(a) for a in added))
+        if removed:
+            parts.append("− " + ", ".join(removed))
+        lines.append("👥 " + " · ".join(parts))
+    if added:
+        line = "📧 Your calendar server will email invitations to: " \
+               + ", ".join(a.email for a in added)
+        if organizer is not None and organizer.email:
+            line += f" (sent as {organizer.email})"
+            if not verified:
+                line += " ⚠️ organizer address not confirmed by the server"
+        lines.append(line)
+    if removed:
+        lines.append("📧 Your calendar server will email cancellations to: " + ", ".join(removed))
+    return lines
+
+
 def _conflict_line(c: EventInstance) -> str:
     if c.all_day:
         return f"{c.summary} (all day {_d(c.start)})"
@@ -147,14 +192,19 @@ def _conflicts(p: Proposal) -> list[str]:
     return conflicts
 
 
-def _lines(p: Proposal, cal_tz_name: str) -> tuple[str, str, list[str], list[str]]:
+def _lines(p: Proposal, cal_tz_name: str, organizer=None, verified: bool = True
+           ) -> tuple[str, str, list[str], list[str]]:
     """(heading prefix, title, detail lines, conflict lines). Dispatches on p.action."""
     if p.action in ("update", "delete") and (p.before is not None or p.action == "delete"):
         prefix, title, lines, conflicts = (_update_lines if p.action == "update"
-                                           else _delete_lines)(p, cal_tz_name)
-        if p.has_attendees:
+                                           else _delete_lines)(p, cal_tz_name, organizer, verified)
+        if p.has_attendees and not any(x.startswith("Also notified") for x in lines):
+            who = _email_list(list(p.existing_attendees))
+            text = "👥 Meeting with attendees; your calendar server may email" \
+                   + (f": {who}" if who else " them")
             lines.insert(len(lines) - 1 if lines and lines[-1].startswith("Calendar:") else len(lines),
-                         "👥 Meeting with attendees: your calendar server may email them about this")
+                         text)
+
         return prefix, title, lines, conflicts
     lines = [_when(p, cal_tz_name)]
     if p.event.rrule:
@@ -166,6 +216,8 @@ def _lines(p: Proposal, cal_tz_name: str) -> tuple[str, str, list[str], list[str
     desc = _clip(p.event.description)
     if desc:
         lines.append(f"📝 {desc}")
+    lines += _attendee_lines(list(p.event.attendees), [], p.event.organizer or organizer,
+                             verified)
     lines.append(f"Calendar: {p.calendar.name}")
     return "📅 ", p.event.title, lines, _conflicts(p)
 
@@ -195,7 +247,7 @@ def _series_note(b: EventInstance, cal_tz_name: str) -> str:
     return f"entire series, {_rrule_text(rr, cal_tz_name)}" if rr else "entire series"
 
 
-def _update_lines(p: Proposal, cal_tz_name: str) -> tuple[str, str, list[str], list[str]]:
+def _update_lines(p: Proposal, cal_tz_name: str, organizer=None, verified: bool = True) -> tuple[str, str, list[str], list[str]]:
     b, ev, ch = p.before, p.event, p.changes
     lines: list[str] = []
     noted = False
@@ -216,6 +268,14 @@ def _update_lines(p: Proposal, cal_tz_name: str) -> tuple[str, str, list[str], l
             ch.description.strip() != (b.description or "").strip():
         new_desc = ch.description.strip()  # shown in full (already capped by validation)
         lines.append(f"📝 {_clip(b.description) or '(none)'} → {new_desc or '(none)'}")
+    if ch is not None:
+        lines += _attendee_lines(list(ch.add_attendees or []), list(ch.remove_attendees or []),
+                                 organizer, verified)
+        if p.existing_attendees and (ch.add_attendees or ch.remove_attendees):
+            gone = {e.lower() for e in (ch.remove_attendees or [])}
+            others = [e for e in p.existing_attendees if e.lower() not in gone]
+            if others:
+                lines.append("Also notified: " + _email_list(others))
     if not lines:
         lines.append("(no visible change)")
     if b.recurring and not noted:
@@ -224,7 +284,7 @@ def _update_lines(p: Proposal, cal_tz_name: str) -> tuple[str, str, list[str], l
     return "✏️ Edit: ", b.summary, lines, _conflicts(p)
 
 
-def _delete_lines(p: Proposal, cal_tz_name: str) -> tuple[str, str, list[str], list[str]]:
+def _delete_lines(p: Proposal, cal_tz_name: str, organizer=None, verified: bool = True) -> tuple[str, str, list[str], list[str]]:
     b = p.before
     title = b.summary if b is not None else p.event.title
     lines = [_when_before(b, cal_tz_name) if b is not None else _when(p, cal_tz_name)]
@@ -250,8 +310,9 @@ def _delete_lines(p: Proposal, cal_tz_name: str) -> tuple[str, str, list[str], l
     return "🗑 Delete: ", title, lines, []
 
 
-def _render(p: Proposal, cal_tz_name: str, tail: str) -> tuple[str, str]:
-    head, title, lines, conflicts = _lines(p, cal_tz_name)
+def _render(p: Proposal, cal_tz_name: str, tail: str, organizer=None,
+            verified: bool = True) -> tuple[str, str]:
+    head, title, lines, conflicts = _lines(p, cal_tz_name, organizer, verified)
     plain = [f"{head}{title}", *lines]
     html = [f"{escape(head)}<b>{escape(title)}</b>", *(escape(x) for x in lines)]
     if conflicts:
@@ -265,10 +326,15 @@ def _render(p: Proposal, cal_tz_name: str, tail: str) -> tuple[str, str]:
     return "\n".join(plain), "<br>".join(html).replace("</ul><br>", "</ul>")
 
 
-def render_card(proposal: Proposal, cal_tz_name: str) -> tuple[str, str]:
-    return _render(proposal, cal_tz_name, FOOTER if proposal.action == "create" else FOOTER_CONFIRM)
+def render_card(proposal: Proposal, cal_tz_name: str, organizer=None, verified: bool = True
+                ) -> tuple[str, str]:
+    """organizer (models.Attendee) / verified: shown on invitation lines (service.organizer,
+    service.organizer_verified)."""
+    return _render(proposal, cal_tz_name, FOOTER if proposal.action == "create" else FOOTER_CONFIRM,
+                   organizer, verified)
 
 
-def render_card_final(proposal: Proposal, status_line: str, cal_tz_name: str = "UTC") -> tuple[str, str]:
+def render_card_final(proposal: Proposal, status_line: str, cal_tz_name: str = "UTC",
+                      organizer=None, verified: bool = True) -> tuple[str, str]:
     """Card text after confirm/cancel/expiry/error: no footer, status line at the end."""
-    return _render(proposal, cal_tz_name, status_line)
+    return _render(proposal, cal_tz_name, status_line, organizer, verified)

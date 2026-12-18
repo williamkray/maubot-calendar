@@ -455,9 +455,62 @@ daily_agenda:
 - `!cal agenda [today|tomorrow]` posts on demand in the current room (auth applies).
 - No LLM is involved, so nothing is sent to the provider.
 
+## 11. v0.3: attendees (invitations)
+
+- `models.Attendee(email, name="")`. Further fields:
+  - `NewEvent.attendees: list[Attendee]` and `NewEvent.organizer: Optional[Attendee]`
+  - `EventChanges.add_attendees: Optional[list[Attendee]]` and
+    `EventChanges.remove_attendees: Optional[list[str]]` (emails)
+  - `EventInstance.attendees: list[str]` (emails, for find results)
+- **Organizer:** config `organizer_email` / `organizer_name` override. Otherwise
+  `CalDAVClient.organizer_addresses()` reads RFC 6638 `C:calendar-user-address-set` from the
+  principal (percent-decoded, validated, `preferred="1"` hrefs first; failures logged at
+  WARNING). Discovery runs on every refresh even when `organizer_email` is set: if the server
+  returns addresses and the configured one is not among them, a WARNING says invitations may not
+  be sent. `service.organizer_addresses` (lowercase set) holds every discovered address plus the
+  configured one; `Agent._check_organizer` accepts any ORGANIZER in it. `service.organizer_verified` is True when discovered, or configured and matched. With no organizer known, adding attendees is a tool
+  error asking the admin to set `organizer_email`.
+- **iCalendar:**
+  - Write `ORGANIZER;CN=..:mailto:..` and
+    `ATTENDEE;CN=..;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:..`.
+  - update_event adds attendees (deduplicated case-insensitively against existing ones) and
+    removes matching ones.
+  - It adds ORGANIZER when the first attendee is added and none exists. It never removes
+    ORGANIZER, even when the last attendee goes (SOGo may not send the cancellation if the
+    ORGANIZER vanishes in the same PUT).
+  - Attendee changes are refused unless every ORGANIZER on the master and its overrides
+    (`ical.organizer_emails`) is absent or equals our organizer (case-insensitive, `mailto:`
+    stripped, percent-decoded): "This meeting is organized by <addr>; only the organizer can
+    change its attendees. Ask them, or edit it in your calendar app."
+  - Other attendees' params (PARTSTAT etc.) are preserved verbatim.
+- **Injection guard:** an address may be ADDED only if it appears in the text of a user message
+  in the current conversation, which is already filtered to authorized senders. The match is
+  case-insensitive. Anything else is a tool error. At most 20 attendees per event, counted
+  after removals (existing - removed + added); emails get basic syntax validation. Removal is
+  unguarded.
+  - Reply fallbacks: `bot.get_context` calls `trim_reply_fallback()` on every event, including the
+    incoming one and thread events (maubot only trims in `client.get_event`), and the guard
+    ignores lines starting with ">" as a second layer.
+  - Address matching is Unicode-aware: a match preceded or followed by a letter/digit
+    ("jöhn@corp.com") is not an address, nor is one preceded by `.`, `%`, `+`, `'` or `-` that
+    would start it mid-token ("jö.hn@corp.com" yields nothing, not "hn@corp.com"); surrounding
+    quotes are stripped. Existing-attendee addresses on cards that do not fully match are shown as
+    "(unparseable address)", and create cards show the sender from `event.organizer` when set.
+  - Names are stripped of Unicode categories Cc/Cf/Zl/Zp, whitespace-collapsed, max 100 chars.
+  - Pasted text from an authorized user counts as typed by them, and bots with sufficient power
+    level count as authorized users. This is accepted residual risk.
+- **Card:** a "👥 Attendees: …" line on create, or "👥 + added · − removed" on update, plus
+  "📧 Your calendar server will email invitations to: … (sent as <organizer email>)", with
+  " ⚠️ organizer address not confirmed by the server" appended when `organizer_verified` is False
+  (and "cancellations to: …" for removals). Attendee changes on a meeting with other attendees add
+  "Also notified: a, b, …" (max 10, then "+N more"; `Proposal.existing_attendees`). Any other
+  update or delete of a meeting shows "👥 Meeting with attendees; your calendar server may
+  email: a, b, …".
+- The server (e.g. SOGo, via implicit scheduling) sends the emails; the bot never sends mail.
+
 ## 8. Out of scope for v1 (v2 backlog, all wanted)
 
-~~Edit/delete events · create recurring events~~ (v0.2) · invites/attendees and ICS
+~~Edit/delete events · create recurring events~~ (v0.2) · ~~invites/attendees~~ (v0.3) and ICS
 attachments · ~~reminders (VALARM) · daily agenda posts~~ (v0.2) · parsing events from
 pasted emails/images · VTODO · per-user calendars/credentials · native
 Anthropic/Gemini adapters · persisting proposals in the DB.

@@ -4,7 +4,7 @@ import pytest
 from datetime import date, datetime, timedelta
 
 from calendarbot.caldav import CalDAVClient, CalDAVError
-from calendarbot.models import EventChanges, NewEvent, Proposal
+from calendarbot.models import Attendee, EventChanges, NewEvent, Proposal
 from calendarbot.service import CalDAVCalendarService, event_id
 from calendarbot.tz import get_tz
 
@@ -125,3 +125,44 @@ async def test_stale_etag_update_is_412(http, cal_url):  # noqa: F811
         await service.apply(stale, "@t:example.org")
     assert ei.value.status == 412
     assert {e.summary for e in await service.find_events(*WINDOW)} == {"B"}
+
+
+async def test_organizer_discovery_does_not_raise(http, cal_url):  # noqa: F811
+    addr = await CalDAVClient(http, cal_url, "test", "test").organizer_address()
+    assert addr is None or "@" in addr  # Radicale may not support calendar-user-address-set
+
+
+async def test_attendees_create_update_roundtrip(http, cal_url):  # noqa: F811
+    service = CalDAVCalendarService(CalDAVClient(http, cal_url, "test", "test"), "",
+                                    "America/Denver", None, organizer_email="Me@Example.com",
+                                    organizer_name="Me")
+    await service.refresh()
+    assert service.organizer == Attendee("me@example.com", "Me")
+    cal = service.default_calendar()
+    ev = NewEvent("Invite test", datetime(2027, 3, 2, 15, 0, tzinfo=DEN),
+                  datetime(2027, 3, 2, 16, 0, tzinfo=DEN), tzid="America/Denver",
+                  attendees=[Attendee("bob@example.com", "Bob, B."), Attendee("c@example.com")])
+    href = await service.apply(Proposal(event=ev, calendar=cal, uid="att-it@calendaragent"),
+                               "@t:example.org")
+    async with http.get(href, auth=AUTH) as r:
+        raw = await r.text()
+    assert "mailto:me@example.com" in raw and "ORGANIZER" in raw
+    evs = await service.find_events(*WINDOW)
+    assert [e.attendees for e in evs] == [["bob@example.com", "c@example.com"]]
+
+    p = await _target(service, event_id(evs[0]), action="update", changes=EventChanges(
+        add_attendees=[Attendee("d@example.com"), Attendee("BOB@example.com")],
+        remove_attendees=["c@example.com"]))
+    await service.apply(p, "@t:example.org")
+    evs = await service.find_events(*WINDOW)
+    assert evs[0].attendees == ["bob@example.com", "d@example.com"]
+
+    p = await _target(service, event_id(evs[0]), action="update", changes=EventChanges(
+        remove_attendees=["bob@example.com", "d@example.com"]))
+    await service.apply(p, "@t:example.org")
+    evs = await service.find_events(*WINDOW)
+    assert evs[0].attendees == []
+    async with http.get(href, auth=AUTH) as r:
+        assert "ORGANIZER" in await r.text()  # kept so the server can send cancellations
+    p = await _target(service, event_id(evs[0]), scope="series", action="delete")
+    await service.apply(p, "@t:example.org")

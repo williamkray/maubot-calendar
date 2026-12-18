@@ -435,3 +435,68 @@ async def test_v02_methods_refuse_other_origin():
             await call
         assert ei.value.status is None
     assert http.calls == []
+
+
+# ---- v0.3: organizer_address ----
+
+def _addr_props(*hrefs):
+    return ("<C:calendar-user-address-set>" + "".join(f"<href>{h}</href>" for h in hrefs)
+            + "</C:calendar-user-address-set>")
+
+
+def test_parse_user_address_picks_first_mailto_lowercased():
+    r = parse_multistatus(ms(resp("/p/", _addr_props(
+        "/principals/jo/", "MAILTO:Jo@Example.com", "mailto:other@example.com"))))[0]
+    assert caldav.parse_user_address(r) == "jo@example.com"
+    assert caldav.parse_user_address(parse_multistatus(ms(resp("/p/", _addr_props("/x/"))))[0]) is None
+    assert caldav.parse_user_address(None) is None
+
+
+async def test_organizer_address_via_principal():
+    http = FakeHTTP({
+        ("PROPFIND", ROOT): (207, ms(resp("/", "<current-user-principal><href>/p/</href>"
+                                               "</current-user-principal>"))),
+        ("PROPFIND", "http://srv:5232/p/"): (207, ms(resp("/p/", _addr_props(
+            "/p/", "mailto:Jo@Example.com")))),
+    })
+    assert await CalDAVClient(http, ROOT, "u", "p").organizer_address() == "jo@example.com"
+
+
+async def test_organizer_address_directly_on_configured_url():
+    http = FakeHTTP({("PROPFIND", ROOT): (207, ms(resp("/", _addr_props("mailto:a@b.co"))))})
+    assert await CalDAVClient(http, ROOT, "u", "p").organizer_address() == "a@b.co"
+    assert len(http.calls) == 1
+
+
+async def test_organizer_address_none_on_missing_property_or_failure():
+    http = FakeHTTP({
+        ("PROPFIND", ROOT): (207, ms(resp("/", "<current-user-principal><href>/p/</href>"
+                                               "</current-user-principal>"))),
+        ("PROPFIND", "http://srv:5232/p/"): (207, ms(resp("/p/", "<displayname>x</displayname>"))),
+    })
+    assert await CalDAVClient(http, ROOT, "u", "p").organizer_address() is None
+    for route in ((500, "boom"), (207, "<not xml"), aiohttp.ClientError("down"),
+                  asyncio.TimeoutError()):
+        assert await CalDAVClient(FakeHTTP({("PROPFIND", ROOT): route}), ROOT, "u", "p"
+                                  ).organizer_address() is None
+    # a cross-origin principal is refused, not followed
+    http = FakeHTTP({("PROPFIND", ROOT): (207, ms(resp("/", "<current-user-principal>"
+                                                            "<href>http://evil.example/p/</href>"
+                                                            "</current-user-principal>")))})
+    assert await CalDAVClient(http, ROOT, "u", "p").organizer_address() is None
+
+
+def test_parse_user_addresses_preferred_percent_decoded_validated():
+    import logging
+    r = parse_multistatus(ms(resp("/p/", _addr_props(
+        "mailto:first@example.com", "mailto:not%20valid", "/principals/x/",
+        "mailto:Pref%2Btag@Example.com"
+    ).replace('<href>mailto:Pref', '<href preferred="1">mailto:Pref'))))[0]
+    warnings = []
+
+    class L:
+        def warning(self, msg, *a):
+            warnings.append(msg % a)
+    assert caldav.parse_user_addresses(r, L()) == ["pref+tag@example.com", "first@example.com"]
+    assert caldav.parse_user_address(r) == "pref+tag@example.com"
+    assert len(warnings) == 1 and "not%20valid" in warnings[0]
