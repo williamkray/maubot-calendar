@@ -41,6 +41,10 @@ class EventInstance:
     recurrence_id: Optional[DateOrDateTime] = None
     override: bool = False      # True for an individually changed (RECURRENCE-ID) instance
     attendees: list[str] = field(default_factory=list)  # ATTENDEE emails (v0.3)
+    # v0.3.1: the VEVENT's own VALARMs. `reminders`: minutes before start (sorted, deduped) for
+    # relative triggers at/before the start; `other_alarms`: how many we can't express that way.
+    reminders: list[int] = field(default_factory=list)
+    other_alarms: int = 0
 
 
 @dataclass
@@ -89,11 +93,14 @@ class EventChanges:
     duration: Optional[timedelta] = None
     add_attendees: Optional[list[Attendee]] = None      # v0.3
     remove_attendees: Optional[list[str]] = None        # v0.3: emails
+    # v0.3.1: None = unchanged; a list REPLACES all VALARMs (minutes before start); [] removes all.
+    reminders: Optional[list[int]] = None
 
     def is_empty(self) -> bool:
         return all(v is None for v in (self.title, self.start, self.end, self.all_day, self.tzid,
                                        self.location, self.description, self.shift, self.duration)) \
-            and not self.add_attendees and not self.remove_attendees
+            and not self.add_attendees and not self.remove_attendees \
+            and self.reminders is None
 
 
 @dataclass

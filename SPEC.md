@@ -435,6 +435,28 @@ error rather than risking a wrong write.
   fresh parse.
 - **Proposal cap** counts only successful proposals.
 
+### 10.7 Reminders on edit (v0.3.1)
+- `EventChanges.reminders: Optional[list[int]]` (minutes before start). `None` = unchanged; a list
+  REPLACES every VALARM; `[]` removes them all. `is_empty()` counts `[]` as a change.
+- `EventInstance.reminders` (sorted, deduped minutes) and `other_alarms` (count) come from the
+  VEVENT's own VALARMs. A TRIGGER counts as minutes-before-start only if it is a relative duration
+  with RELATED absent or START and is <= 0 (`-PT15M` -> 15, `PT0M`/`-PT0S` -> 0; W/D/H/M/S
+  supported, rounded to whole minutes). Absolute (VALUE=DATE-TIME), RELATED=END, positive and
+  unparseable/overflowing triggers, non-DISPLAY alarms (EMAIL/AUDIO) and alarms more than 40320
+  min ahead count in `other_alarms` (so a replace never silently rewrites them; the card warns).
+  Each occurrence carries its source VEVENT's values. An unterminated VALARM makes a reminder edit
+  refuse (ValueError) rather than drop the event properties it swallowed.
+- `ical.update_event` removes every VALARM of the master and of every override of the UID, then
+  appends DISPLAY alarms in build_event's format (DESCRIPTION = that VEVENT's SUMMARY after the
+  update). Other lines are untouched; overrides whose alarms change get SEQUENCE/DTSTAMP bumped.
+  Works for recurring series (no time shift involved, so the 10.6 shift refusals don't apply).
+- `propose_update.reminders_minutes` (<= 3 ints, 0..40320; omit = unchanged). `find_events` items show
+  `reminders` when non-empty and `other_alarms` when > 0, so the model can keep existing ones.
+  If the given set equals the current one (and there are no other alarms) it is dropped as a
+  non-change, so models that fill optional arrays with `[]` can't force a no-op write.
+- Card: `⏰ Reminders: <list>` or `⏰ Reminders: none`, with ` (was: ...)` when the event had some;
+  `⚠️ N other alarm(s) set elsewhere will be replaced` when `before.other_alarms > 0`.
+
 ### 10.5 Daily agenda
 Config:
 ```yaml

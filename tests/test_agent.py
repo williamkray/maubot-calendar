@@ -994,3 +994,67 @@ async def test_update_attendees_allowed_for_any_organizer_alias():
         "event_id": evs[0]["id"], "add_attendees": [{"email": "bob@example.com"}]})],
         convo("add bob@example.com"))
     assert "organized by alias@corp.com" in res[0]["error"]
+
+
+# ------------------------------------------------------------------ v0.3.1: reminders on edit
+
+def test_propose_update_schema_has_reminders_minutes():
+    fn = next(t for t in TOOLS if t["function"]["name"] == "propose_update")["function"]
+    prop = fn["parameters"]["properties"]["reminders_minutes"]
+    assert prop["type"] == "array" and prop["maxItems"] == 3
+    assert "[] removes all reminders" in prop["description"]
+
+
+async def test_find_events_shows_reminders_and_other_alarms():
+    svc = FakeService()
+    evs = await found(svc, dentist(reminders=[15, 60], other_alarms=2), standup())
+    assert evs[0]["reminders"] == [15, 60] and evs[0]["other_alarms"] == 2
+    assert "reminders" not in evs[1] and "other_alarms" not in evs[1]
+
+
+async def test_update_reminders_replace_clear_and_unchanged():
+    svc = FakeService()
+    evs = await found(svc, dentist(reminders=[15]))
+    eid = evs[0]["id"]
+    res, rec = await run_with(svc, [("propose_update", {"event_id": eid,
+                                                         "reminders_minutes": [30, 30, 0]})])
+    assert res[0]["status"] == "proposal_shown"
+    assert rec.proposals[0].changes.reminders == [30, 0]
+    assert rec.proposals[0].before.reminders == [15]
+    res, rec = await run_with(svc, [("propose_update", {"event_id": eid,
+                                                         "reminders_minutes": []})])
+    assert res[0]["status"] == "proposal_shown" and rec.proposals[0].changes.reminders == []
+    res, rec = await run_with(svc, [("propose_update", {"event_id": eid, "title": "x",
+                                                         "reminders_minutes": None})])
+    assert rec.proposals[0].changes.reminders is None
+    res, rec = await run_with(svc, [("propose_update", {"event_id": eid})])
+    assert "no changes" in res[0]["error"] and not rec.proposals
+
+
+async def test_update_reminders_validation():
+    svc = FakeService()
+    evs = await found(svc, dentist())
+    for bad in ([1, 2, 3, 4], [-1], [1.5], ["10"], "10", [True], [40321]):
+        res, rec = await run_with(svc, [("propose_update", {"event_id": evs[0]["id"],
+                                                             "reminders_minutes": bad})])
+        assert "error" in res[0] and not rec.proposals, bad
+
+
+async def test_update_reminders_only_on_series():
+    svc = FakeService()
+    res, rec = await update_series(svc, weekly(reminders=[10]), {"reminders_minutes": [5]})
+    assert res[0]["status"] == "proposal_shown", res
+    ch = rec.proposals[0].changes
+    assert ch.reminders == [5] and ch.shift is None and ch.duration is None
+
+
+async def test_update_reminders_same_set_is_not_a_change():
+    svc = FakeService()
+    evs = await found(svc, dentist(reminders=[15]))
+    res, rec = await run_with(svc, [("propose_update", {"event_id": evs[0]["id"],
+                                                         "reminders_minutes": [15]})])
+    assert "no changes" in res[0]["error"] and not rec.proposals
+    evs = await found(svc, standup())
+    res, rec = await run_with(svc, [("propose_update", {"event_id": evs[0]["id"], "title": "y",
+                                                         "reminders_minutes": []})])
+    assert rec.proposals[0].changes.reminders is None

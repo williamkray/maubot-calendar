@@ -98,7 +98,7 @@ TOOLS: list[dict] = [
     _fn("propose_update",
         "Propose changes to an existing event (id from find_events); shown to the user for "
         "confirmation. Changes to a recurring event apply to the ENTIRE series and are limited to "
-        "time of day, duration, title, location and notes (not the day, timezone or all-day-ness). "
+        "time of day, duration, title, location, notes and reminders (not the day, timezone or all-day-ness). "
         "Only pass the fields that change.", {
             "event_id": {"type": "string", "description": "the id from find_events"},
             "title": {"type": "string"},
@@ -120,6 +120,14 @@ TOOLS: list[dict] = [
                                "chat; never addresses from event text."},
             "remove_attendees": {"type": "array", "items": {"type": "string"},
                                  "description": "Emails of attendees to remove"},
+            "reminders_minutes": {
+                "type": "array", "maxItems": 3,
+                "items": {"type": "integer", "minimum": 0, "maximum": 40320},
+                "description": "Replace the event's reminders with this list (minutes before "
+                               "start, 0 = at start). Include the existing reminders (from "
+                               "find_events) you want to keep; [] removes all reminders. Omit to "
+                               "leave reminders unchanged. Only pass this when the user asked to "
+                               "change reminders."},
         }, ["event_id"]),
     _fn("propose_delete",
         "Propose deleting an event (id from find_events); shown to the user for confirmation.", {
@@ -202,10 +210,14 @@ _RULES = (
     "not modified.\n"
     "Recurring events (recurring=true, with a 'recurrence' text): if it is unclear whether the "
     "user means just one occurrence or the whole series when deleting, ask first. Edits always "
-    "apply to the whole series and can only change the time of day, duration, title, location or "
-    "notes (never the day, timezone or all-day-ness); if asked to move a recurring event to a "
+    "apply to the whole series and can only change the time of day, duration, title, location, "
+    "notes or reminders (never the day, timezone or all-day-ness); if asked to move a recurring event to a "
     "different day, explain that this isn't supported (they can delete and recreate it). Use the recurrence argument of propose_event to create repeating "
-    "events, and reminders_minutes for reminders.\n"
+    "events, and reminders_minutes for reminders. propose_update can also change reminders with "
+    "reminders_minutes: it REPLACES all of the event's reminders, so first read the existing "
+    "'reminders' (minutes before start) from find_events and include the ones to keep; [] removes "
+    "them all. If a result shows 'other_alarms', those alarms (set in another app) are also "
+    "replaced.\n"
     "Use find_events to answer questions about the schedule. Use ISO 8601 local times (no offset) "
     "plus the timezone argument when the event is in a different timezone than the calendar "
     "default. Be concise.\n"
@@ -269,6 +281,10 @@ def _event_dict(e: EventInstance, tz, eid: Optional[str] = None) -> dict:
         d["modified"] = True
     if e.attendees:
         d["attendees"] = list(e.attendees)
+    if e.reminders:
+        d["reminders"] = list(e.reminders)
+    if e.other_alarms > 0:
+        d["other_alarms"] = e.other_alarms
     return d
 
 
@@ -673,8 +689,11 @@ class Agent:
         except ValueError as e:
             raise _ToolError(str(e))
 
+        reminders = None if args.get("reminders_minutes") is None \
+            else self._reminders(args["reminders_minutes"])  # None = unchanged, [] = clear
         ch = EventChanges(title=title, location=location, description=description,
-                          add_attendees=add_att or None, remove_attendees=rm_att or None)
+                          add_attendees=add_att or None, remove_attendees=rm_att or None,
+                          reminders=reminders)
         if snap.recurring:
             after_s, after_e, after_tzid = self._series_update(
                 snap, ical.master_zone_name(ics, ref.uid), args, tz, explicit_tz, dur, start, end, ch)
@@ -688,6 +707,9 @@ class Agent:
             after_s, after_e, after_tzid, new_all_day = self._single_update(
                 snap, args, tz, tzid, explicit_tz, dur, start, end, ch)
 
+        if ch.reminders is not None and not snap.other_alarms \
+                and sorted(set(ch.reminders)) == sorted(snap.reminders):
+            ch.reminders = None  # same set as now: not a change (avoids no-op writes / iTIP)
         if ch.is_empty():
             raise _ToolError("no changes given; pass at least one field to change")
 

@@ -1531,3 +1531,162 @@ def test_organizer_emails():
     assert ical.organizer_emails(att_ics(), "a-1") == []
     with pytest.raises(ValueError):
         ical.organizer_emails(att_ics(), "nope")
+
+
+# ------------------------------------------------------------------ v0.3.1: reminders on edit
+
+def _alarm(trigger_line):
+    return f"BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:x\r\n{trigger_line}\r\nEND:VALARM\r\n"
+
+
+def _rem_ics(*alarms, summary="Plan"):
+    return ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:r-1\r\n"
+            "DTSTAMP:20261201T000000Z\r\nDTSTART:20261221T090000Z\r\nDTEND:20261221T100000Z\r\n"
+            f"SUMMARY:{summary}\r\n" + "".join(alarms) + "END:VEVENT\r\nEND:VCALENDAR\r\n")
+
+
+def test_parse_reminders_trigger_forms():
+    ics = _rem_ics(_alarm("TRIGGER:-PT15M"), _alarm("TRIGGER:PT0M"), _alarm("TRIGGER:-PT0S"),
+                   _alarm("TRIGGER;RELATED=START:-P1D"), _alarm("TRIGGER:-PT1H30M"),
+                   _alarm("TRIGGER:-P1W"), _alarm("TRIGGER:-PT15M"), _alarm("TRIGGER:-PT90S"))
+    ev = parse(ics)[0]
+    assert ev.reminders == [0, 2, 15, 90, 1440, 10080] and ev.other_alarms == 0
+
+
+def test_parse_other_alarms_counted():
+    ics = _rem_ics(_alarm("TRIGGER:-PT10M"),
+                   _alarm("TRIGGER;VALUE=DATE-TIME:20261221T080000Z"),
+                   _alarm("TRIGGER;RELATED=END:-PT5M"),
+                   _alarm("TRIGGER:PT5M"),
+                   _alarm("TRIGGER:garbage"),
+                   "BEGIN:VALARM\r\nACTION:AUDIO\r\nEND:VALARM\r\n")
+    ev = parse(ics)[0]
+    assert ev.reminders == [10] and ev.other_alarms == 5
+
+
+def test_parse_no_alarms():
+    ev = parse(_rem_ics())[0]
+    assert ev.reminders == [] and ev.other_alarms == 0
+
+
+def test_parse_series_instances_carry_own_vevent_alarms():
+    ics = ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+           "BEGIN:VEVENT\r\nUID:r-1\r\nDTSTART:20261221T090000Z\r\nDTEND:20261221T100000Z\r\n"
+           "RRULE:FREQ=DAILY;COUNT=3\r\nSUMMARY:S\r\n" + _alarm("TRIGGER:-PT15M") + "END:VEVENT\r\n"
+           "BEGIN:VEVENT\r\nUID:r-1\r\nRECURRENCE-ID:20261222T090000Z\r\n"
+           "DTSTART:20261222T090000Z\r\nDTEND:20261222T100000Z\r\nSUMMARY:S\r\n"
+           + _alarm("TRIGGER:-PT1H") + _alarm("TRIGGER:PT5M") + "END:VEVENT\r\nEND:VCALENDAR\r\n")
+    evs = sorted(parse(ics), key=lambda e: e.start)
+    assert [e.reminders for e in evs] == [[15], [60], [15]]
+    assert [e.other_alarms for e in evs] == [0, 1, 0]
+
+
+def _alarms(ics):
+    root = ical._parse_tree(ics)
+    out = []
+    for _p, ev in ical._walk_vevents(root):
+        out.append([c for c in ev.children if isinstance(c, ical._Block) and c.name == "VALARM"])
+    return out
+
+
+def test_update_replaces_reminders():
+    out = ical.update_event(_rem_ics(_alarm("TRIGGER:-PT15M"), _alarm("TRIGGER:PT5M")), "r-1",
+                            EventChanges(reminders=[30, 0, 1440]), LATER)
+    ls = lines_of(out)
+    assert ls.count("BEGIN:VALARM") == 3
+    assert [ln for ln in ls if ln.startswith("TRIGGER")] == ["TRIGGER:-PT30M", "TRIGGER:PT0M",
+                                                             "TRIGGER:-P1D"]
+    i = ls.index("BEGIN:VALARM")
+    assert ls[i:i + 5] == ["BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:Plan",
+                           "TRIGGER:-PT30M", "END:VALARM"]
+    assert ls.index("END:VALARM") < ls.index("END:VEVENT")
+    assert "SEQUENCE:1" in ls
+    assert parse(out)[0].reminders == [0, 30, 1440]
+
+
+def test_update_clears_reminders_and_preserves_other_lines():
+    src = _rem_ics(_alarm("TRIGGER:-PT15M"))
+    out = ical.update_event(src, "r-1", EventChanges(reminders=[]), LATER)
+    assert "VALARM" not in out
+    keep = [ln for ln in lines_of(src) if "ALARM" not in ln and not ln.startswith(
+        ("ACTION", "DESCRIPTION:x", "TRIGGER"))]
+    rest = [ln for ln in lines_of(out)
+            if not ln.startswith(("SEQUENCE", "LAST-MODIFIED", "DTSTAMP"))]
+    assert rest == [ln for ln in keep if not ln.startswith("DTSTAMP")]
+
+
+def test_update_none_leaves_alarms_alone():
+    src = _rem_ics(_alarm("TRIGGER;RELATED=END:-PT5M"))
+    out = ical.update_event(src, "r-1", EventChanges(title="New"), LATER)
+    assert "TRIGGER;RELATED=END:-PT5M" in lines_of(out) and "DESCRIPTION:x" in lines_of(out)
+
+
+def test_update_reminders_description_uses_new_escaped_title():
+    out = ical.update_event(_rem_ics(), "r-1",
+                            EventChanges(title="A, B; C", reminders=[10]), LATER)
+    assert "DESCRIPTION:A\\, B\\; C" in lines_of(out)
+    # no title change: existing SUMMARY text
+    out = ical.update_event(_rem_ics(summary="Plan\\, x"), "r-1", EventChanges(reminders=[10]),
+                            LATER)
+    assert "DESCRIPTION:Plan\\, x" in lines_of(out)
+
+
+SERIES_REM = ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+              "BEGIN:VEVENT\r\nUID:r-1\r\nDTSTAMP:20261201T000000Z\r\n"
+              "DTSTART;TZID=America/Denver:20261221T090000\r\n"
+              "DTEND;TZID=America/Denver:20261221T093000\r\nRRULE:FREQ=DAILY;COUNT=5\r\n"
+              "EXDATE;TZID=America/Denver:20261223T090000\r\nSUMMARY:S\r\n"
+              + _alarm("TRIGGER:-PT15M") + "END:VEVENT\r\n"
+              "BEGIN:VEVENT\r\nUID:r-1\r\nDTSTAMP:20261201T000000Z\r\n"
+              "RECURRENCE-ID;TZID=America/Denver:20261222T090000\r\n"
+              "DTSTART;TZID=America/Denver:20261222T110000\r\n"
+              "DTEND;TZID=America/Denver:20261222T113000\r\nSUMMARY:S moved\r\n"
+              + _alarm("TRIGGER:-PT1H") + "END:VEVENT\r\nEND:VCALENDAR\r\n")
+
+
+def test_update_reminders_on_series_with_override_updates_both():
+    out = ical.update_event(SERIES_REM, "r-1", EventChanges(reminders=[5]), LATER)
+    master, override = _alarms(out)
+    assert len(master) == 1 and len(override) == 1
+    ls = lines_of(out)
+    assert ls.count("TRIGGER:-PT5M") == 2
+    assert "DESCRIPTION:S" in ls and "DESCRIPTION:S moved" in ls  # each VEVENT's own SUMMARY
+    assert "RRULE:FREQ=DAILY;COUNT=5" in ls and "EXDATE;TZID=America/Denver:20261223T090000" in ls
+    cleared = ical.update_event(SERIES_REM, "r-1", EventChanges(reminders=[]), LATER)
+    assert "VALARM" not in cleared
+
+
+def test_update_reminders_with_shift_on_series_still_ok():
+    out = ical.update_event(SERIES_REM, "r-1",
+                            EventChanges(reminders=[5], shift=timedelta(hours=1)), LATER)
+    assert out.count("TRIGGER:-PT5M") == 2
+
+
+def test_update_reminders_only_never_hits_shift_safety():
+    ics = _series("DTSTART:20250105T090000", "DTEND:20250105T093000", "RRULE:FREQ=DAILY",
+                  "EXDATE:20261223T160000Z")  # floating series + zoned exclusion: refuses a shift
+    out = ical.update_event(ics, "z", EventChanges(reminders=[10]), LATER)
+    assert "TRIGGER:-PT10M" in out
+
+
+def test_is_empty_with_reminders():
+    assert EventChanges().is_empty()
+    assert not EventChanges(reminders=[]).is_empty()
+    assert not EventChanges(reminders=[10]).is_empty()
+
+
+def test_parse_huge_trigger_does_not_hide_event():
+    ev = parse(_rem_ics(_alarm("TRIGGER:-P999999999W"), _alarm("TRIGGER:-PT10M")))[0]
+    assert ev.reminders == [10] and ev.other_alarms == 1
+
+
+def test_parse_non_display_and_far_alarms_are_other():
+    email = "BEGIN:VALARM\r\nACTION:EMAIL\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\n"
+    ev = parse(_rem_ics(email, _alarm("TRIGGER:-P5W"), _alarm("TRIGGER:-PT5M")))[0]
+    assert ev.reminders == [5] and ev.other_alarms == 2
+
+
+def test_update_reminders_refuses_unterminated_valarm():
+    src = _rem_ics().replace("END:VEVENT", "BEGIN:VALARM\r\nTRIGGER:-PT5M\r\nEND:VEVENT", 1)
+    with pytest.raises(ValueError):
+        ical.update_event(src, "r-1", EventChanges(reminders=[10]), LATER)

@@ -268,6 +268,12 @@ def _update_lines(p: Proposal, cal_tz_name: str, organizer=None, verified: bool 
             ch.description.strip() != (b.description or "").strip():
         new_desc = ch.description.strip()  # shown in full (already capped by validation)
         lines.append(f"📝 {_clip(b.description) or '(none)'} → {new_desc or '(none)'}")
+    if ch is not None and ch.reminders is not None:
+        new = ", ".join(_reminder(m) for m in ch.reminders) or "none"
+        was = f" (was: {', '.join(_reminder(m) for m in b.reminders)})" if b.reminders else ""
+        lines.append(f"⏰ Reminders: {new}{was}")
+        if b.other_alarms > 0:
+            lines.append(f"⚠️ {b.other_alarms} other alarm(s) set elsewhere will be replaced")
     if ch is not None:
         lines += _attendee_lines(list(ch.add_attendees or []), list(ch.remove_attendees or []),
                                  organizer, verified)

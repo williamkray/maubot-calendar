@@ -278,3 +278,35 @@ def test_unparseable_existing_attendee_and_create_sender():
     ev.organizer = Attendee("orig@x.org")
     plain, _ = render_card(prop(ev), "America/Denver", Attendee("cur@x.org"), True)
     assert "(sent as orig@x.org)" in plain and "cur@x.org" not in plain
+
+
+# ------------------------------------------------------------------ v0.3.1: reminders on edit
+
+def _rem_card(changes, **before_kw):
+    p = _update_prop(changes)
+    for k, v in before_kw.items():
+        setattr(p.before, k, v)
+    return render_card(p, "America/Denver")[0]
+
+
+def test_update_card_reminders_replace_with_was():
+    plain = _rem_card(EventChanges(reminders=[15, 1440]), reminders=[0, 60])
+    assert "⏰ Reminders: 15 min before, 1 day before (was: at the start, 1 hour before)" in plain
+    assert "no visible change" not in plain and "other alarm" not in plain
+
+
+def test_update_card_reminders_none_and_no_was():
+    assert "⏰ Reminders: none (was: 15 min before)" in _rem_card(EventChanges(reminders=[]),
+                                                                  reminders=[15])
+    plain = _rem_card(EventChanges(reminders=[]))
+    assert "⏰ Reminders: none\n" in plain + "\n" and "(was" not in plain
+
+
+def test_update_card_other_alarms_warning():
+    plain = _rem_card(EventChanges(reminders=[10]), other_alarms=2)
+    assert "⚠️ 2 other alarm(s) set elsewhere will be replaced" in plain
+
+
+def test_update_card_no_reminder_line_when_unchanged():
+    plain = _rem_card(EventChanges(title="X"), reminders=[10], other_alarms=1)
+    assert "Reminders" not in plain and "other alarm" not in plain

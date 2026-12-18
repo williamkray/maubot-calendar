@@ -82,6 +82,12 @@ Supported repeats: daily, weekly (on given weekdays), monthly (on given days of 
 yearly, with an interval ("every 2 weeks") and either a count or an end date. Up to 3 reminders
 per event (0 minutes to 4 weeks before); they are written as display alarms (VALARM).
 
+**Changing reminders on an existing event** works too ("remind me 1 hour before instead", "remove the
+reminders"). The new list replaces all existing reminders, and the card shows the new and old ones. Alarms
+set in other apps that can't be expressed as "N minutes before the start" (absolute or after-start
+triggers) are replaced as well, and the card warns about them. For repeating events it applies to the whole
+series, including individually changed occurrences.
+
 ## Attendees and invitations
 
 Ask the bot to invite people by typing their email address in the chat:

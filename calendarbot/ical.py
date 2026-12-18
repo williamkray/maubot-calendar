@@ -308,7 +308,9 @@ def _parse_prop(line: str) -> Optional[Prop]:
 
 def _components(ics: str) -> tuple[list[list[Prop]], list[list[Prop]]]:
     """Returns (vevents, vtimezones), each a list of that component's own properties
-    (properties of nested components such as VALARM / STANDARD are excluded)."""
+    (properties of nested components such as VALARM / STANDARD are excluded, except that each
+    VALARM of a VEVENT adds one synthetic ("VALARM", TRIGGER params + X-ACTION, TRIGGER value)
+    prop to its parent)."""
     vevents: list[list[Prop]] = []
     vtzs: list[list[Prop]] = []
     stack: list[tuple[str, list[Prop]]] = []
@@ -326,6 +328,14 @@ def _components(ics: str) -> tuple[list[list[Prop]], list[list[Prop]]]:
                 continue
             del stack[idx + 1:]
             _, props = stack.pop()
+            if comp == "VALARM" and stack and stack[-1][0] == "VEVENT":
+                # synthetic ("VALARM", TRIGGER params, TRIGGER value) prop on the parent VEVENT;
+                # value None when the alarm has no TRIGGER
+                trig = _first(props, "TRIGGER")
+                act = _first(props, "ACTION")
+                tparams = dict(trig[1]) if trig else {}
+                tparams["X-ACTION"] = act[2].strip().upper() if act else ""
+                stack[-1][1].append(("VALARM", tparams, trig[2] if trig else None))
             if comp == "VEVENT":
                 vevents.append(props)
             elif comp == "VTIMEZONE":
@@ -459,6 +469,27 @@ class _Ev:
     rid: Optional[tuple] = None                   # (value, is_date)
     cancelled: bool = False
     attendees: list = field(default_factory=list)  # emails
+    reminders: list = field(default_factory=list)  # minutes before start
+    other_alarms: int = 0
+
+
+def _alarm_minutes(params: dict, value: Optional[str]) -> Optional[int]:
+    """Minutes before start for a DISPLAY alarm with a relative TRIGGER at/before the start
+    (RELATED absent or START) and at most 4 weeks before, else None (other ACTIONs such as
+    EMAIL/AUDIO, absolute, RELATED=END, after start, too far ahead, unparseable)."""
+    if params.get("X-ACTION", "DISPLAY") != "DISPLAY":
+        return None
+    if value is None or params.get("VALUE", "DURATION").upper() != "DURATION" \
+            or params.get("RELATED", "START").upper() != "START":
+        return None
+    try:
+        td = _parse_duration(value)
+    except (ValueError, OverflowError):
+        return None
+    if td > timedelta(0):
+        return None
+    m = int(-td.total_seconds() / 60 + 0.5)
+    return m if m <= 40320 else None  # agent.MAX_REMINDER_MINUTES
 
 
 def _mailto_email(value: str) -> str:
@@ -490,8 +521,10 @@ def _read_event(props: list[Prop], vtz: dict[str, str], default_tz: tzinfo,
         elif not all_day and end_is_date:
             end = datetime.combine(end, time(), tzinfo=start.tzinfo)
     elif du is not None:
-        delta = _parse_duration(du[2])
-        end = start + delta
+        try:
+            end = start + _parse_duration(du[2])
+        except OverflowError:
+            end = None
     if end is None:
         end = start + timedelta(days=1) if all_day else start
     if all_day and end <= start:
@@ -513,6 +546,15 @@ def _read_event(props: list[Prop], vtz: dict[str, str], default_tz: tzinfo,
         rid = _parse_dt(rp[2], rp[1], vtz, default_tz)
     rr = _first(props, "RRULE")
     status = _first(props, "STATUS")
+    mins: set[int] = set()
+    other = 0
+    for p in props:
+        if p[0] == "VALARM":
+            m = _alarm_minutes(p[1], p[2])
+            if m is None:
+                other += 1
+            else:
+                mins.add(m)
     return _Ev(
         uid=_text(props, "UID").strip() or fallback_uid,
         summary=_text(props, "SUMMARY"),
@@ -523,6 +565,7 @@ def _read_event(props: list[Prop], vtz: dict[str, str], default_tz: tzinfo,
         exdates=exdates, rid=rid,
         cancelled=bool(status and status[2].strip().upper() == "CANCELLED"),
         attendees=[e for e in (_mailto_email(p[2]) for p in props if p[0] == "ATTENDEE") if e],
+        reminders=sorted(mins), other_alarms=other,
     )
 
 
@@ -635,7 +678,8 @@ def _parse_events(ics, default_tz, ws, we, href, calendar) -> list[EventInstance
             location=ev.location, description=ev.description, recurring=recurring,
             href=href, calendar=calendar, rrule=rule,
             recurrence_id=ev.rid[0] if override and ev.rid else start, override=override,
-            attendees=list(ev.attendees or master_attendees.get(ev.uid, []))))
+            attendees=list(ev.attendees or master_attendees.get(ev.uid, [])),
+            reminders=list(ev.reminders), other_alarms=ev.other_alarms))
 
     def in_window(start, end) -> bool:
         return _overlaps(_as_dt(start, default_tz), _as_dt(end, default_tz), ws, we)
@@ -1164,7 +1208,12 @@ def update_event(ics: str, uid: str, changes, dtstamp: datetime,
     changes.remove_attendees matched by email, on the master AND every override of this UID.
     ORGANIZER (from `organizer`) is added when the first attendee is added and none exists; it is
     never removed (even when the last attendee is). Other attendee lines
-    keep all params verbatim. Adding attendees with no `organizer` raises ValueError."""
+    keep all params verbatim. Adding attendees with no `organizer` raises ValueError.
+
+    Reminders (v0.3.1): when changes.reminders is not None, every VALARM of the master AND of
+    every override of this UID is removed and one VALARM per entry (minutes before start, as in
+    build_event; DESCRIPTION = that VEVENT's SUMMARY after this update) is appended; [] just
+    removes them. None leaves VALARMs untouched. Works on recurring series too."""
     root = _parse_tree(ics)
     ev = _find_master(root, uid)
     vcal = _owner(root, ev)
@@ -1180,15 +1229,40 @@ def update_event(ics: str, uid: str, changes, dtstamp: datetime,
 
     _update_times(root, vcal, ev, own_props, vtz_map, changes, dtstamp)
     _bump(ev, dtstamp)
+    bumped = {id(ev)}
+    reminders = getattr(changes, "reminders", None)
+    if reminders is not None:
+        for block in _attendee_blocks(root, uid):
+            _replace_alarms(block, reminders)
+            if id(block) not in bumped:
+                bumped.add(id(block))
+                _bump(block, dtstamp)
     add = list(getattr(changes, "add_attendees", None) or [])
     remove = {_clean_email(e) for e in (getattr(changes, "remove_attendees", None) or [])}
     if add or remove:
         if add and organizer is None:
             raise ValueError("no organizer address known; cannot add attendees")
         for block in _attendee_blocks(root, uid):
-            if _apply_attendees(block, add, remove, organizer) and block is not ev:
+            if _apply_attendees(block, add, remove, organizer) and id(block) not in bumped:
+                bumped.add(id(block))
                 _bump(block, dtstamp)
     return _render(root)
+
+
+def _replace_alarms(ev: _Block, minutes: list[int]) -> None:
+    """Drop every VALARM of one VEVENT and append DISPLAY alarms (same format as build_event).
+    Raises ValueError on an unterminated VALARM (it would swallow the event's own properties)."""
+    if any(isinstance(c, _Block) and c.name == "VALARM" and c.end is None for c in ev.children):
+        raise ValueError("this event has a malformed alarm; edit its reminders in another app")
+    ev.children[:] = [c for c in ev.children
+                      if not (isinstance(c, _Block) and c.name == "VALARM")]
+    summary = _first([p for _i, _l, p in _own(ev)], "SUMMARY")
+    desc = summary[2] if summary else ""  # raw (already escaped) text
+    for m in minutes:
+        alarm = _Block("BEGIN:VALARM")
+        alarm.children = ["ACTION:DISPLAY", f"DESCRIPTION:{desc}", f"TRIGGER:{_trigger(m)}"]
+        alarm.end = "END:VALARM"
+        ev.children.append(alarm)
 
 
 def _strict_zone(tzid: str, vtz_map: dict[str, str]) -> tzinfo:
