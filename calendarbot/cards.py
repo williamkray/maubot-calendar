@@ -149,10 +149,13 @@ def _conflicts(p: Proposal) -> list[str]:
 
 def _lines(p: Proposal, cal_tz_name: str) -> tuple[str, str, list[str], list[str]]:
     """(heading prefix, title, detail lines, conflict lines). Dispatches on p.action."""
-    if p.action == "update" and p.before is not None:
-        return _update_lines(p, cal_tz_name)
-    if p.action == "delete":
-        return _delete_lines(p, cal_tz_name)
+    if p.action in ("update", "delete") and (p.before is not None or p.action == "delete"):
+        prefix, title, lines, conflicts = (_update_lines if p.action == "update"
+                                           else _delete_lines)(p, cal_tz_name)
+        if p.has_attendees:
+            lines.insert(len(lines) - 1 if lines and lines[-1].startswith("Calendar:") else len(lines),
+                         "👥 Meeting with attendees: your calendar server may email them about this")
+        return prefix, title, lines, conflicts
     lines = [_when(p, cal_tz_name)]
     if p.event.rrule:
         lines.append(f"🔁 {_rrule_text(p.event.rrule, cal_tz_name)}")

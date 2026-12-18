@@ -424,8 +424,10 @@ error rather than risking a wrong write.
   `EventRef.occurrence` and part of the event id hash. Updating an override instance is refused
   ("That occurrence was individually changed..."); deleting it adds an EXDATE at the original
   slot and removes the override.
-- **D4 attendees.** Update and delete (any scope) are refused when the master or an override has
-  an ATTENDEE (`ical.has_attendees`): the server may send iTIP updates/cancellations.
+- **D4 attendees.** Update and delete of meetings (master or override has an ATTENDEE) are
+  allowed, but the card warns "👥 Meeting with attendees: your calendar server may email them
+  about this" (`Proposal.has_attendees`), since servers like SOGo may send iTIP
+  updates/cancellations. The human confirmation is the review step.
 - **D5 fresh snapshot.** `service.load_target` always parses the snapshot from the freshly
   fetched ics (the instance filling `ref.occurrence`). If the registry instance's summary/start/
   end differ, it raises `StaleEventError` and the tool error says "That event changed since I

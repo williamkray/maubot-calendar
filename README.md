@@ -62,10 +62,11 @@ bot:    🗑 Delete: Dentist ...
     all-day and timed, or changing the dates of an all-day series (deleting it is fine);
   - an occurrence that was individually changed in your calendar (you can still delete that
     occurrence);
-  - meetings with attendees (editing or deleting them could send invitations or cancellations);
   - events whose timezone it can't interpret (for example a Windows-style name such as
     "Mountain Standard Time"); deleting the whole series is still allowed.
   - an event that changed since the bot last looked it up (it searches again).
+- **Meetings with attendees** can be edited or deleted, but the card warns that your calendar
+  server (SOGo, for example) may email the attendees about the change.
 - If the event changed on the server between the proposal and your confirmation, the card says
   "This event changed since I proposed this; ask me again." and nothing is written.
 

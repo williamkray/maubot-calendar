@@ -98,4 +98,5 @@ class Proposal:
     changes: Optional[EventChanges] = None      # update only
     scope: str = "series"       # recurring targets: "series" | "occurrence" (occurrence: delete only)
     etag: Optional[str] = None  # ETag of the resource when proposed; writes use If-Match
+    has_attendees: bool = False # update/delete of a meeting: the server may notify attendees
     ics_hash: Optional[str] = None  # sha256 of the resource body at proposal time (weak/no ETag)

@@ -124,8 +124,6 @@ MAX_REMINDER_MINUTES = 40320
 PROPOSE_TOOLS = ("propose_event", "propose_update", "propose_delete")
 UNKNOWN_ID = "unknown event id; search again with find_events"
 STALE = "That event changed since I last looked; let me search again (call find_events)."
-ATTENDEES = ("This is a meeting with attendees; edit or cancel it in your calendar app so "
-             "invitations are handled.")
 OVERRIDDEN = ("That occurrence was individually changed in your calendar; I can only edit the "
               "whole series from a regular occurrence, or you can change it in your calendar app.")
 DIFFERENT_DAY = ("Moving a recurring series to a different day isn't supported; I can change the "
@@ -465,10 +463,8 @@ class Agent:
 
     @staticmethod
     def _guard(ics: str, ref: EventRef, check_tz: bool) -> Optional[str]:
-        """Refuse edits that could corrupt data or notify other people. -> tzid of the master."""
+        """Refuse edits that could corrupt data. -> tzid of the master."""
         try:
-            if ical.has_attendees(ics, ref.uid):
-                raise _ToolError(ATTENDEES)
             tzid, ok = ical.master_tz_status(ics, ref.uid)
         except ValueError:
             raise _ToolError("that event no longer exists; search again with find_events")
@@ -588,7 +584,8 @@ class Agent:
                 self.log.warning("conflict lookup failed: %r", e)
         proposal = Proposal(event=event, calendar=cal, conflicts=conflicts, requester=requester,
                             uid=ref.uid, action="update", target=ref, before=snap, changes=ch,
-                            scope="series", etag=etag, ics_hash=ical.ics_digest(ics))
+                            scope="series", etag=etag, ics_hash=ical.ics_digest(ics),
+                            has_attendees=ical.has_attendees(ics, ref.uid))
         note = await on_propose(proposal)
         if snap.recurring:
             when = series_change_text(proposal, self.service.tz_name) or "(time of day unchanged)"
@@ -685,7 +682,8 @@ class Agent:
         cal = self._target_calendar(ref)
         proposal = Proposal(event=self._snapshot_event(snap), calendar=cal, requester=requester,
                             uid=ref.uid, action="delete", target=ref, before=snap, scope=scope,
-                            etag=etag, ics_hash=ical.ics_digest(ics))
+                            etag=etag, ics_hash=ical.ics_digest(ics),
+                            has_attendees=ical.has_attendees(ics, ref.uid))
         note = await on_propose(proposal)
         return {"status": "proposal_shown", "awaiting_confirmation": True,
                 "shown_on_card": _when_before(snap, self.service.tz_name),

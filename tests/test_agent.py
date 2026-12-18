@@ -633,19 +633,26 @@ async def test_unresolvable_tzid_refuses_update_and_occurrence_delete_but_not_se
     res, rec = await run_with(svc, [("propose_delete", {"event_id": evs[0]["id"],
                                                         "scope": "series"})])
     assert res[0]["status"] == "proposal_shown"
-
-
 ATT_MSG = ("This is a meeting with attendees; edit or cancel it in your calendar app so "
            "invitations are handled.")
 
 
-async def test_meetings_with_attendees_refused():
+async def test_meetings_with_attendees_allowed_and_flagged():
+    from calendarbot.cards import render_card
     svc = FakeService()
     evs = await found(svc, dentist())
     svc.extra["d1"] = ["ATTENDEE;CN=Bob:mailto:bob@example.com"]
     for tool, args in (("propose_update", {"title": "x"}), ("propose_delete", {})):
         res, rec = await run_with(svc, [(tool, {"event_id": evs[0]["id"], **args})])
-        assert res[0] == {"error": ATT_MSG} and not rec.proposals
+        assert res[0]["status"] == "proposal_shown"
+        p = rec.proposals[0]
+        assert p.has_attendees is True
+        assert "Meeting with attendees" in render_card(p, "America/Denver")[0]
+    svc2 = FakeService()
+    evs2 = await found(svc2, dentist())
+    res, rec = await run_with(svc2, [("propose_delete", {"event_id": evs2[0]["id"]})])
+    assert rec.proposals[0].has_attendees is False
+    assert "Meeting with attendees" not in render_card(rec.proposals[0], "America/Denver")[0]
 
 
 async def test_override_instance_update_refused_delete_uses_recurrence_id():
