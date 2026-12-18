@@ -1,0 +1,72 @@
+# Calendar Agent configuration.
+
+# The name people use to get the bot's attention in rooms with more than two
+# members. Leave blank to use the bot's displayname (or mxid localpart). Set it
+# explicitly if clients put a different nick in message bodies on tab-completion.
+name: ''
+
+# Who may talk to the bot AND confirm proposals (the same gate covers both).
+# A user is allowed if EITHER rule holds:
+#  1. their MXID fully matches one of the regexes in allowed_users
+#     (re.fullmatch, so anchors are optional; write '@.*:myhomeserver\.tld' to
+#     allow your whole homeserver). An empty list grants nobody via this rule.
+#  2. their power level in the room is >= min_power_level (100 = room admins).
+allowed_users: []
+min_power_level: 100
+
+# Reply in a thread under the user's message and keep context within the thread.
+reply_in_thread: true
+
+# Context limits for what is sent to the LLM (system prompt not included).
+max_words: 1500
+max_context_messages: 20
+
+# Maximum model <-> tool round trips per user message.
+max_tool_rounds: 6
+
+# Minutes before an unconfirmed proposal expires. Proposals live in memory only,
+# so they are also lost when the bot restarts.
+proposal_ttl_minutes: 60
+
+# Which entry of `backends` to use.
+default_backend: main
+
+# LLM backends. Only `openai_compat` exists so far: any OpenAI-style
+# /chat/completions endpoint (OpenAI, DigitalOcean inference, Ollama, vLLM,
+# LiteLLM, OpenRouter, ...). IMPORTANT: the model MUST support tool calling.
+backends:
+  main:
+    type: openai_compat
+    base_url: https://inference.do-ai.run/v1
+    api_key: CHANGEME
+    # Pin a dated snapshot for stable behavior. Benchmarked default.
+    model: deepseek-v4-flash-0731
+    # Good alternative: model: glm-5.3-flash
+    temperature: 0.2
+    # Leave blank for the provider default.
+    max_tokens:
+  # Example of a second backend; switch with default_backend: alt
+  # alt:
+  #   type: openai_compat
+  #   base_url: https://inference.do-ai.run/v1
+  #   api_key: CHANGEME
+  #   model: glm-5.3-flash
+  #   temperature: 0.2
+  #   max_tokens:
+
+# CalDAV connection. `url` may be a calendar URL, a principal URL, or just the
+# server root; calendars are discovered automatically. Use an APP PASSWORD.
+caldav:
+  url: https://dav.example.com/
+  username: CHANGEME
+  password: CHANGEME
+  # Displayname or URL slug of the calendar new events go to by default.
+  # Blank = the first calendar found.
+  default_calendar: ''
+
+# IANA timezone override (e.g. America/Denver). Blank = use the calendar's own
+# timezone if it advertises one, otherwise UTC (with a warning in the log).
+timezone: ''
+
+# Extra instructions appended to the built-in system prompt.
+system_prompt_extra: ''

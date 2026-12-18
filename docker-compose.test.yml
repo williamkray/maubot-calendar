@@ -1,0 +1,12 @@
+# Self-contained Radicale for integration tests: user test / password test.
+#   docker compose -f docker-compose.test.yml up -d
+services:
+  radicale:
+    image: tomsquest/docker-radicale
+    container_name: calendarbot-test-radicale
+    ports:
+      - "127.0.0.1:5232:5232"
+    volumes:
+      - ./tests/radicale/config:/config/config:ro
+      - ./tests/radicale/users:/config/users:ro
+    restart: unless-stopped

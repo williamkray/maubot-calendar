@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.mbp
+.pytest_cache/
+CLAUDE.local.md
+.claude/settings.local.json

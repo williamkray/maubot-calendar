@@ -1,15 +1,135 @@
-# maubot-calendar
+# Calendar Agent
 
-An agentic calendar assistant for Matrix, built as a maubot plugin.
+A [maubot](https://github.com/maubot/maubot) plugin (`org.jobmachine.calendaragent`) that puts
+an LLM-powered calendar assistant in a Matrix room. It talks to your CalDAV server, answers
+questions about your schedule, and proposes new events. **Nothing is written to the calendar
+until an authorized user confirms it.**
 
-## Goal
+## What it does
 
-Talk to an agent in a Matrix room that connects to your CalDAV server and helps
-you add things to your calendar (and eventually query and manage it).
+```
+alice:  Calendar Agent, dentist next Tuesday 3pm for an hour
+bot:    📅 Dentist
+        Tue 2026-12-22 15:00–16:00 (America/Denver)
+        Calendar: Personal
+        ⚠️ Conflicts with:
+        - Team lunch (Tue 2026-12-22 14:30–15:30)
+        React 👍 to add, ❌ to cancel (or reply yes/no).
+alice:  (reacts 👍)
+bot:    (edits the card) ... ✅ Added to Personal by alice
 
-## Initial direction (not yet decided)
+alice:  what's on tomorrow?
+bot:    Tomorrow (Fri 2026-12-18) you have Standup at 09:30 and Pottery at 18:00.
+```
 
-- maubot plugin, like the other bots in `../`
-- Pluggable LLM backends, in the style of `../maubot-chatgpt` (which currently
-  talks to DigitalOcean inference endpoints, among others)
-- CalDAV as the calendar backend
+- Reads events (time-range search, recurring events expanded) and proposes new ones.
+- Understands per-event timezones ("flight lands 14:00 Tokyo time") and all-day events.
+- The proposal card shows the weekday next to the date, the timezone, and any conflicts.
+- Confirm with 👍 (also ✅ ✔ 👌) or reply `yes`; cancel with ❌ (also 👎 🚫) or reply `no`.
+- v1 does not edit/delete events, create recurring events, or handle attendees. See `SPEC.md`.
+
+The bot responds when mentioned by name, in DMs, in threads it started or that started with a
+message addressed to it, and to replies to its own messages.
+
+## Install
+
+Requires a stock maubot (the plugin uses only what the upstream image ships).
+
+```sh
+scripts/build.sh        # creates org.jobmachine.calendaragent-v<version>.mbp
+```
+
+Upload the `.mbp` in the maubot admin UI (Plugins), create an instance bound to a bot client,
+then edit the instance config (below) and invite the bot to a room.
+
+## Configuration
+
+See `base-config.yaml` for all options with comments. The essentials:
+
+- `backends` / `default_backend`: the LLM. `type: openai_compat` works with any OpenAI-style
+  `/chat/completions` endpoint (OpenAI, DigitalOcean inference, Ollama, vLLM, LiteLLM,
+  OpenRouter). Set `base_url`, `api_key`, `model`. **The model must support tool calling.**
+- `caldav.url`, `username`, `password`: the CalDAV endpoint and an **app password**. `url` can be a
+  calendar URL, a principal URL, or the server root; calendars are discovered automatically.
+  `default_calendar` (displayname or URL slug) chooses where new events go; blank = first found.
+- `timezone`: IANA override. Blank = the calendar's own timezone, else UTC (warning logged).
+- `allowed_users` / `min_power_level`: who may use the bot (below).
+- `proposal_ttl_minutes`: unconfirmed proposals expire (default 60) and are lost on restart.
+
+### Who may use it
+
+A user may chat with the bot **and** confirm proposals if either holds:
+
+1. their MXID fully matches a regex in `allowed_users` (`re.fullmatch`, so
+   `'@.*:example\.org'` allows a whole homeserver; an empty list grants nobody via this rule), or
+2. their power level in that room is at least `min_power_level` (default 100, room admins).
+
+Everyone else gets one polite refusal per thread, and their reactions are ignored.
+
+### CalDAV URL examples
+
+| Server | URL |
+|---|---|
+| Radicale | `https://host/` or `https://host/<user>/` or a calendar `https://host/<user>/<id>/` |
+| SOGo | `https://host/SOGo/dav/<user>/Calendar/personal/` (or `.../Calendar/` to list all) |
+| Nextcloud | `https://host/remote.php/dav/calendars/<user>/<calendar>/` (or `.../remote.php/dav/`) |
+
+Use an app password, not your main password.
+
+### Model choice
+
+Benchmarked on DigitalOcean serverless inference (5 cases x 5 runs: relative dates, schedule
+lookup, foreign timezone, all-day, ambiguous request that must not propose):
+
+| model | score | notes |
+|---|---|---|
+| `deepseek-v4-flash-0731` | 25/25 | default; cheapest output, about $0.0006 per interaction |
+| `glm-5.3-flash` | 22/25 | good alternate; its "misses" were harmless parallel tool calls |
+| `minimax-m3.1-flash` | 23/25 | one all-day off-by-one |
+| `openai-gpt-oss-120b` | 23/25 | hallucinated weekdays |
+| `anthropic-claude-5.5-haiku` | 20/25 | over-asks about "next Tuesday" |
+| `mistral-3-14B` | 20/25 | resolves "next Tuesday" a week late |
+| `gpt-5.4-nano`, `gpt-4o-mini` | poor | over-ask or describe instead of calling tools |
+
+Pin a dated snapshot for stable behavior and re-run the harness after changing models (below).
+If the endpoint rejects tools, the bot says so in the room.
+
+## Commands
+
+- `!cal` / `!cal help`: help
+- `!cal calendars`: calendars with timezones, the default, and the resolved timezone and its source
+- `!cal refresh`: re-run discovery
+- `!cal pending`: open proposals in this room, with age
+
+Commands require the same authorization as chatting.
+
+## Privacy and security
+
+- **Privacy:** messages in the conversation, and any calendar contents the agent reads (event
+  titles, times, locations, descriptions), are sent to the configured LLM provider. If that is a
+  concern, point the bot at a self-hosted model or a provider you trust.
+- **Credentials** (CalDAV password, LLM API key) are stored in the maubot instance config.
+- **Shared calendar:** anyone allowed by `allowed_users` or `min_power_level` in a room the bot has
+  joined can read and write the configured calendar through it. Be careful which rooms you invite
+  it to, and keep `min_power_level` at admin level unless you mean otherwise.
+- Pending proposals are in memory only. A user's identity is recorded in the event as
+  `X-MAUBOT-CREATED-BY`.
+
+## Development and testing
+
+Everything runs in the upstream maubot image so tests see exactly the production packages
+(no `icalendar`, `caldav`, or `tzdata`; timezones use `dateutil.tz`).
+
+```sh
+scripts/test.sh -q                                  # unit tests, no network
+docker compose -f docker-compose.test.yml up -d     # Radicale on 127.0.0.1:5232 (test/test)
+scripts/test.sh -q -m integration                   # CalDAV + service tests against Radicale
+DO_API_KEY=... scripts/test.sh -q -m live           # opt-in model evaluation
+scripts/build.sh                                    # build the .mbp
+```
+
+Design notes are in `SPEC.md`; module contracts live in `calendarbot/models.py`.
+
+## License
+
+MIT, see `LICENSE`.
