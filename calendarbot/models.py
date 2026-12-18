@@ -35,6 +35,7 @@ class EventInstance:
     recurring: bool = False
     href: Optional[str] = None
     calendar: str = ""          # Calendar.name
+    calendar_url: str = ""      # Calendar.url (identifies the calendar; names can repeat)
     rrule: str = ""             # master's RRULE value (no "RRULE:" prefix) for recurring events
     # The occurrence slot this instance fills: the RECURRENCE-ID value for an override instance,
     # else its own start. Used as EventRef.occurrence and for the event id.

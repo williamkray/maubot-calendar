@@ -100,7 +100,7 @@ context from visible text only, which is fine for v1.
 
 | tool | args | behavior |
 |---|---|---|
-| `list_calendars` | — | name, URL slug, TZ, whether it's the default |
+| `list_calendars` | — | name, URL slug, TZ, whether it's the default, `read_only: true` if so (§12) |
 | `find_events` | `start`, `end` (ISO 8601), `query?`, `calendar?` | CalDAV time-range REPORT; returns ≤ 50 events (summary, start, end, location, all_day, recurring) |
 | `propose_event` | `title`, `start`, `end` **or** `duration_minutes`, `all_day?`, `timezone?` (IANA), `location?`, `description?`, `calendar?` | Validates the event and creates a **pending proposal**. The bot posts the proposal card. The tool result tells the model "proposal shown; awaiting user confirmation". |
 
@@ -112,7 +112,7 @@ Validation in `propose_event`:
 - timezone must resolve via `gettz`
 - the calendar must exist
 - if `find_events` finds overlapping events, attach them to the card as a
-  warning
+  warning (across ALL calendars since v0.4, see §12.1)
 
 ### 3.3 Confirmation flow (the simplest version)
 
@@ -262,6 +262,7 @@ caldav:
   username: CHANGEME
   password: CHANGEME              # app password
   default_calendar: ''            # displayname or URL slug; blank = first found
+  read_only_calendars: []         # displaynames/slugs the bot reads but never writes (§12)
 timezone: ''                      # IANA override; blank = infer from calendar
 
 system_prompt_extra: ''           # appended to the built-in system prompt
@@ -270,7 +271,7 @@ system_prompt_extra: ''           # appended to the built-in system prompt
 ## 5. Commands
 
 - `!cal` — help
-- `!cal calendars` — list discovered calendars and the resolved TZ
+- `!cal calendars` — list discovered calendars (read-only ones marked) and the resolved TZ
 - `!cal refresh` — re-run discovery
 - `!cal pending` — list open proposals in this room
 
@@ -529,6 +530,53 @@ daily_agenda:
   update or delete of a meeting shows "👥 Meeting with attendees; your calendar server may
   email: a, b, …".
 - The server (e.g. SOGo, via implicit scheduling) sends the emails; the bot never sends mail.
+
+## 12. v0.4: cross-calendar conflicts, read-only calendars
+
+### 12.1 Cross-calendar conflicts
+- `propose_event` looks for conflicts across ALL calendars (`find_events(..., calendar=None)`),
+  not just the target. `propose_update` does the same when the time changes; the event being
+  edited is excluded from its own conflicts (by UID, so other occurrences of the same series are
+  excluded too), including events on OTHER calendars that share its UID.
+- Lookup is tolerant of partial failure: calendars are queried concurrently
+  (`asyncio.gather(..., return_exceptions=True)`); each failing calendar is logged as a warning
+  (with its name) and the others' results are kept. `find_events` raises only if every calendar
+  failed, or if a specific calendar was requested and it failed.
+- A card conflict line whose event is on a different calendar than the proposal's target gets
+  ` (on <calendar name>)` appended (`EventInstance.calendar`). A failed lookup stays non-fatal:
+  the proposal is shown without conflicts and the failure is logged.
+
+### 12.2 `caldav.read_only_calendars`
+- A list of displaynames or URL slugs (same matching as `default_calendar`, case-insensitive).
+  The bot may read them (search, conflicts, agenda) but never create, edit or delete events on
+  them. Missing, null, or a single string are accepted. Hot-reloaded like `default_calendar`.
+- `service.is_read_only(cal) -> bool`. In `refresh`: a read-only configured default (or, with a
+  blank default, a read-only first calendar) is replaced by the first writable calendar with a
+  warning. If every calendar is read-only a default is still kept (for the timezone) and all
+  writes are refused. Names matching no calendar are logged as warnings.
+- An entry marks a calendar read-only if it equals that calendar's own name OR slug
+  (case-insensitive); so an entry matching several calendars marks all of them. `is_read_only`
+  checks the given calendar itself, not the first name match.
+- Calendar identity for writes is the href, not the name: `service.calendar_for_href(href)`
+  returns the discovered calendar whose URL is the longest same-origin path-prefix of the href
+  (percent-encoding/trailing slash ignored). `agent` (`propose_update`/`propose_delete`, and
+  `proposal.calendar`) and `service.apply` (update/delete) use it for the read-only check, never
+  `EventRef.calendar` (a name, possibly duplicated or stale after a rename). Fail closed: if no
+  calendar contains the href the agent refuses ("can't tell which calendar this event is on; try
+  `!cal refresh`") and `apply` raises `CalDAVError`. For create, `proposal.calendar` is checked.
+  `EventInstance.calendar_url` carries the calendar URL.
+- Enforcement: `service.apply` / `create` raise `CalDAVError` ("calendar 'X' is read-only for
+  this bot") when the target calendar is read-only. This is re-checked at confirm time, since
+  the config may have changed after the proposal; `bot._decide` reports it like any apply error.
+- Agent: `list_calendars` adds `"read_only": true`; `propose_event` refuses with "calendar 'X' is
+  read-only for this bot; choose another calendar"; `propose_update`/`propose_delete` refuse with
+  "event is on read-only calendar 'X'; it can't be changed from here". The system prompt says
+  read-only calendars may be searched and used for conflicts but never proposed into, and its
+  `Calendars:` line marks them `(read-only)`. If every calendar is read-only, `propose_event`
+  says "all calendars are read-only for this bot; nothing can be created".
+- Config parsing: a string is split on commas; a list keeps string items (others are skipped with
+  a warning); a dict/int/bool value is ignored with a warning.
+- `!cal calendars` appends " (read-only)".
 
 ## 8. Out of scope for v1 (v2 backlog, all wanted)
 

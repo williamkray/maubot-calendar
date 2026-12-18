@@ -178,14 +178,32 @@ def _attendee_lines(added: list, removed: list[str], organizer=None,
     return lines
 
 
-def _conflict_line(c: EventInstance) -> str:
+def _conflict_line(c: EventInstance, target=None, zone=None) -> str:
+    """`target`: the proposal's Calendar; conflicts on another calendar get "(on X)" (compared by
+    URL when both are known, else by name). `zone`: show timed conflicts in this tz (the card's
+    own zone) instead of the conflicting event's stored zone (e.g. UTC for many invitations)."""
+    t_url, t_name = (getattr(target, "url", "") or ""), (getattr(target, "name", "") or "")
+    other = (c.calendar_url != t_url) if (c.calendar_url and t_url) else \
+        bool(t_name) and c.calendar != t_name
+    where = f" (on {c.calendar})" if c.calendar and other else ""
     if c.all_day:
-        return f"{c.summary} (all day {_d(c.start)})"
-    return f"{c.summary} ({_d(c.start)} {_t(c.start)}–{_t(c.end)})"
+        return f"{c.summary} (all day {_d(c.start)}){where}"
+    s, e = c.start, c.end
+    if zone is not None and isinstance(s, datetime) and s.tzinfo and isinstance(e, datetime) and e.tzinfo:
+        s, e = s.astimezone(zone), e.astimezone(zone)
+    return f"{c.summary} ({_d(s)} {_t(s)}–{_t(e)}){where}"
+
+
+def _card_zone(p: Proposal):
+    st = p.event.start if p.event is not None else None
+    if isinstance(st, datetime) and st.tzinfo:
+        return st.tzinfo
+    return get_tz(p.event.tzid) if p.event is not None and p.event.tzid else None
 
 
 def _conflicts(p: Proposal) -> list[str]:
-    conflicts = [_conflict_line(c) for c in p.conflicts[:MAX_CONFLICTS]]
+    zone = _card_zone(p)
+    conflicts = [_conflict_line(c, p.calendar, zone) for c in p.conflicts[:MAX_CONFLICTS]]
     extra = len(p.conflicts) - MAX_CONFLICTS
     if extra > 0:
         conflicts.append(f"…and {extra} more")

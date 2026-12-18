@@ -163,6 +163,9 @@ See `base-config.yaml` for all options with comments. The essentials:
 - `caldav.url`, `username`, `password`: the CalDAV endpoint and an **app password**. `url` can be a
   calendar URL, a principal URL, or the server root; calendars are discovered automatically.
   `default_calendar` (displayname or URL slug) chooses where new events go; blank = first found.
+  `read_only_calendars` (list of displaynames or URL slugs) are calendars the bot reads (search,
+  conflicts, daily agenda) but never creates, edits or deletes events on, e.g. a work calendar managed
+  elsewhere. Conflicts on a proposal card are checked across all calendars.
 - `organizer_email` / `organizer_name`: your address for invitations, if the CalDAV server
   doesn't advertise it (see Attendees).
 - `timezone`: IANA override. Blank = the calendar's own timezone, else UTC (warning logged).
@@ -211,7 +214,7 @@ If the endpoint rejects tools, the bot says so in the room.
 ## Commands
 
 - `!cal` / `!cal help`: help
-- `!cal calendars`: calendars with timezones, the default, and the resolved timezone and its source
+- `!cal calendars`: calendars with timezones, the default, read-only ones, and the resolved timezone and its source
 - `!cal refresh`: re-run discovery
 - `!cal pending`: open proposals in this room, with age
 - `!cal agenda [today|tomorrow]`: post the agenda for today (default) or tomorrow here

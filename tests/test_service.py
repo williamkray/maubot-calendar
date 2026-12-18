@@ -39,8 +39,8 @@ class FakeClient:
         return f"{cal.url}{uid}.ics"
 
 
-def svc(client, default="", tz=""):
-    return CalDAVCalendarService(client, default, tz, None)
+def svc(client, default="", tz="", ro=None):
+    return CalDAVCalendarService(client, default, tz, None, read_only_calendars=ro)
 
 
 async def test_default_selection_and_tz():
@@ -511,3 +511,113 @@ async def test_organizer_addresses_set_includes_all_and_config():
                               organizer_email="me@x.org")
     await s.refresh()
     assert s.organizer_addresses == {"a@x.org", "b@x.org", "me@x.org"}
+
+
+# ------------------------------------------------------------------ v0.4 read-only
+
+async def test_default_selection_skips_read_only(caplog):
+    s = svc(FakeClient([WORK, PERS]), default="work", ro=["Work"])
+    await s.refresh()
+    assert s.default_calendar() is PERS
+    s = svc(FakeClient([WORK, PERS]), ro=["work"])  # blank default, first is read-only
+    await s.refresh()
+    assert s.default_calendar() is PERS
+    s = svc(FakeClient([WORK, PERS]), ro=["Work", "personal"])  # all read-only: keep a default
+    await s.refresh()
+    assert s.default_calendar() is WORK and s.ready
+    with pytest.raises(CalDAVError):
+        await s.create(new_event(), WORK)
+    with caplog.at_level("WARNING"):
+        s = CalDAVCalendarService(FakeClient([WORK, PERS]), "", "", None, read_only_calendars=["nope"])
+        await s.refresh()
+    assert "nope" in caplog.text
+
+
+async def test_is_read_only_by_name_and_slug():
+    s = svc(FakeClient([WORK, PERS]), ro=["WORK", "personal"])
+    await s.refresh()
+    assert s.is_read_only(WORK) and s.is_read_only(PERS)  # name; slug
+    s = svc(FakeClient([WORK, PERS]), ro=["Personal Stuff"])
+    await s.refresh()
+    assert s.is_read_only(PERS) and not s.is_read_only(WORK)
+    s = svc(FakeClient([WORK, PERS]))
+    await s.refresh()
+    assert not s.is_read_only(WORK)
+
+
+async def test_apply_refuses_read_only_calendar():
+    c = EditClient([PERS, WORK])
+    s = svc(c, tz="America/Denver", ro=["Work"])
+    await s.refresh()
+    with pytest.raises(CalDAVError, match="read-only"):
+        await s.apply(Proposal(event=new_event(), calendar=WORK, uid="u@x"), "@w:x")
+    ref = EventRef("Work", f"{WORK.url}e.ics", "e", None, False)
+    with pytest.raises(CalDAVError, match="read-only"):
+        await s.apply(Proposal(event=new_event(), calendar=PERS, action="delete", target=ref,
+                               uid="e", etag='"v1"'), "@w:x")
+    assert not c.puts and not c.deletes and not c.gets
+    # config changed after the proposal was made
+    s.read_only_names = ["Personal Stuff"]
+    with pytest.raises(CalDAVError, match="read-only"):
+        await s.apply(Proposal(event=new_event(), calendar=PERS, uid="u@x"), "@w:x")
+
+
+WORK_DUP = Calendar("https://x/user/work2/", "Work", "Asia/Tokyo")
+
+
+async def test_calendar_for_href_longest_prefix():
+    inner = Calendar("https://x/user/work/sub/", "Sub")
+    s = svc(FakeClient([WORK, PERS, inner]))
+    await s.refresh()
+    assert s.calendar_for_href(f"{WORK.url}e.ics") is WORK
+    assert s.calendar_for_href(f"{inner.url}e.ics") is inner
+    assert s.calendar_for_href("/user/personal/e.ics") is PERS
+    assert s.calendar_for_href("https://x/user/workshop/e.ics") is None
+    assert s.calendar_for_href("https://other/user/work/e.ics") is None
+    assert s.calendar_for_href("") is None
+
+
+async def test_apply_uses_href_calendar_for_read_only_and_fails_closed():
+    c = EditClient([WORK, WORK_DUP, PERS])
+    s = svc(c, tz="America/Denver", ro=["work2"])  # slug of the second "Work"
+    await s.refresh()
+    assert s.is_read_only(WORK_DUP) and not s.is_read_only(WORK)
+    for action in ("update", "delete"):
+        ref = EventRef("Work", f"{WORK_DUP.url}e.ics", "e", None, False)  # name says Work
+        p = Proposal(event=new_event(), calendar=WORK, action=action, target=ref, uid="e",
+                     etag='"v1"', changes=EventChanges(title="x") if action == "update" else None)
+        with pytest.raises(CalDAVError, match="read-only"):
+            await s.apply(p, "@w:x")
+        ref = EventRef("Personal Stuff", "https://nowhere/zz/e.ics", "e", None, False)
+        p = Proposal(event=new_event(), calendar=PERS, action=action, target=ref, uid="e",
+                     etag='"v1"', changes=EventChanges(title="x") if action == "update" else None)
+        with pytest.raises(CalDAVError, match="can't tell which calendar"):
+            await s.apply(p, "@w:x")
+    assert not c.puts_existing and not c.deletes and not c.gets
+
+
+class BadCalClient(FakeClient):
+    def __init__(self, cals, bad, **kw):
+        super().__init__(cals, **kw)
+        self.bad = bad
+
+    async def query(self, cal, start, end):
+        if cal.name in self.bad:
+            raise CalDAVError("boom", 500)
+        return await super().query(cal, start, end)
+
+
+async def test_find_events_partial_failure(caplog):
+    ics = vevent("a1", "Lunch", "DTSTART:20261222T120000Z", "DTEND:20261222T130000Z")
+    c = BadCalClient([WORK, PERS], {"Work"}, data={PERS.url: [(f"{PERS.url}a1.ics", ics)]})
+    s = await ready(c)
+    a, b = datetime(2026, 12, 22, tzinfo=DEN), datetime(2026, 12, 23, tzinfo=DEN)
+    with caplog.at_level("WARNING"):
+        out = await s.find_events(a, b)
+    assert [e.summary for e in out] == ["Lunch"] and out[0].calendar_url == PERS.url
+    assert "Work" in caplog.text
+    with pytest.raises(CalDAVError):  # specific calendar requested and it failed
+        await s.find_events(a, b, calendar="Work")
+    s = await ready(BadCalClient([WORK, PERS], {"Work", "Personal Stuff"}))
+    with pytest.raises(CalDAVError):  # all failed
+        await s.find_events(a, b)

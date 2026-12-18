@@ -40,6 +40,9 @@ class Svc:
     def default_calendar(self): return CAL
     def get_calendar(self, n):
         return {"": CAL, None: CAL, "personal": CAL, "work": WORK}.get((n or "").lower() or None)
+    def is_read_only(self, cal): return False
+    def calendar_for_href(self, href):
+        return next((c for c in (CAL, WORK) if href.startswith(c.url)), None)
     async def find_events(self, start, end, query=None, calendar=None): return []
     def event_id(self, inst): return event_id(inst)
     def resolve(self, eid): return None

@@ -9,12 +9,17 @@ import uuid
 from collections import OrderedDict
 from datetime import datetime, time, timedelta, timezone
 from typing import Optional
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 from . import ical
 from .caldav import CalDAVClient, CalDAVError, StaleEventError, resolve_href
 from .models import Attendee, Calendar, EventInstance, EventRef, NewEvent, Proposal
 from .tz import UTC, get_tz, resolve_default_tz
+
+
+def _origin(u) -> tuple:
+    return (u.scheme, (u.hostname or "").lower(),
+            u.port or {"http": 80, "https": 443}.get(u.scheme))
 
 
 def new_uid() -> str:
@@ -39,9 +44,12 @@ def calendar_slug(cal: Calendar) -> str:
 
 class CalDAVCalendarService:
     def __init__(self, client: CalDAVClient, default_calendar: str, config_tz: str, log=None,
-                 organizer_email: str = "", organizer_name: str = "") -> None:
+                 organizer_email: str = "", organizer_name: str = "",
+                 read_only_calendars: Optional[list[str]] = None) -> None:
         self.client = client
         self.default_name = (default_calendar or "").strip()
+        self.read_only_names: list[str] = [
+            str(n).strip() for n in (read_only_calendars or []) if n and str(n).strip()]
         self.config_tz = (config_tz or "").strip()
         self.log = log or logging.getLogger(__name__)
         self._calendars: list[Calendar] = []
@@ -68,14 +76,37 @@ class CalDAVCalendarService:
                 return c
         return None
 
+    def _read_only(self, cal: Calendar) -> bool:
+        keys = {cal.name.strip().lower(), calendar_slug(cal).lower()}
+        return any(n.strip().lower() in keys for n in self.read_only_names)
+
+    def is_read_only(self, cal: Calendar) -> bool:
+        """True if `cal` matches a read_only_calendars entry (displayname or URL slug)."""
+        return self._read_only(cal)
+
+    def _check_writable(self, cal: Calendar) -> None:
+        if self.is_read_only(cal):
+            raise CalDAVError(f"calendar {cal.name!r} is read-only for this bot")
+
     async def refresh(self) -> None:
         cals = await self.client.discover()
         if not cals:
             raise CalDAVError("No calendars found")
+        for n in self.read_only_names:
+            if self._match(cals, n) is None:
+                self.log.warning("read_only_calendars entry %r matches no calendar", n)
         default = self._match(cals, self.default_name) if self.default_name else None
         if self.default_name and default is None:
             self.log.warning("default_calendar %r not found; using %r", self.default_name, cals[0].name)
         default = default or cals[0]
+        if self._read_only(default):
+            writable = next((c for c in cals if not self._read_only(c)), None)
+            if writable is not None:
+                self.log.warning("default calendar %r is read-only; using %r instead",
+                                 default.name, writable.name)
+                default = writable
+            else:
+                self.log.warning("every calendar is read-only; the bot cannot write events")
         self.tz_name, self.tz = resolve_default_tz(self.config_tz, default.tz)
         if get_tz(self.config_tz) is not None:
             self.tz_source = "config"
@@ -137,6 +168,39 @@ class CalDAVCalendarService:
             return self._default
         return self._match(self._calendars, name_or_slug)
 
+    def calendar_for_href(self, href: str) -> Optional[Calendar]:
+        """The discovered calendar whose collection URL is the longest path-prefix of `href`
+        (same origin; percent-encoding and trailing slashes ignored). None if no calendar
+        contains it: callers must fail closed."""
+        if not href or not href.strip():
+            return None
+        cals = self._calendars
+        if not cals:
+            return None
+        base = getattr(self.client, "url", None) or cals[0].url
+        try:
+            h = urlsplit(urljoin(base, href.strip()))
+        except ValueError:
+            return None
+        hpath = unquote(h.path)
+        best: Optional[Calendar] = None
+        best_len = -1
+        for c in cals:
+            u = urlsplit(c.url)
+            if _origin(u) != _origin(h):
+                continue
+            p = unquote(u.path).rstrip("/")
+            if (hpath == p or hpath.startswith(p + "/")) and len(p) > best_len:
+                best, best_len = c, len(p)
+        return best
+
+    def _calendar_for_target(self, target: EventRef) -> Calendar:
+        cal = self.calendar_for_href(target.href)
+        if cal is None:
+            raise CalDAVError("can't tell which calendar this event is on; refusing to write "
+                              f"({target.href})")
+        return cal
+
     # ------------------------------------------------------------------ reading
 
     def _sort_key(self, e: EventInstance) -> datetime:
@@ -154,12 +218,31 @@ class CalDAVCalendarService:
             targets = [cal]
         else:
             targets = self.calendars()
-        out: list[EventInstance] = []
-        for cal in targets:
-            loop = asyncio.get_running_loop()
+        loop = asyncio.get_running_loop()
+
+        async def one(cal: Calendar) -> list[EventInstance]:
+            res: list[EventInstance] = []
             for href, ics in await self.client.query(cal, start, end):
-                out.extend(await loop.run_in_executor(None, functools.partial(
-                    ical.parse_events, ics, self.tz, start, end, href, cal.name)))
+                parsed = await loop.run_in_executor(None, functools.partial(
+                    ical.parse_events, ics, self.tz, start, end, href, cal.name))
+                for e in parsed:
+                    e.calendar_url = cal.url
+                res.extend(parsed)
+            return res
+
+        results = await asyncio.gather(*(one(c) for c in targets), return_exceptions=True)
+        out: list[EventInstance] = []
+        failures = []
+        for cal, r in zip(targets, results):
+            if isinstance(r, BaseException):
+                if not isinstance(r, Exception):
+                    raise r
+                self.log.warning("event lookup failed for calendar %r: %s", cal.name, r)
+                failures.append(r)
+            else:
+                out.extend(r)
+        if failures and (calendar or len(failures) == len(targets)):
+            raise failures[0]
         if query and query.strip():
             q = query.strip().lower()
             out = [e for e in out
@@ -233,6 +316,8 @@ class CalDAVCalendarService:
             if not found:
                 raise StaleEventError("that occurrence no longer exists as it was shown", 409)
         fresh = found[0]
+        fresh.calendar_url = instance.calendar_url if instance is not None else (
+            (self.calendar_for_href(ref.href) or Calendar("", "")).url)
         if instance is not None and (
                 fresh.summary != instance.summary
                 or not self._same_slot(fresh.start, instance.start)
@@ -246,6 +331,7 @@ class CalDAVCalendarService:
         """PUT the event and return its href. With a caller-supplied `uid` (stable per
         proposal), a 412 means an earlier attempt already created it: return the href as
         success. Without one, generate a UID and retry once with a fresh one on a 412."""
+        self._check_writable(calendar)
         if uid:
             ics = ical.build_event(event, uid, datetime.now(timezone.utc))
             try:
@@ -272,6 +358,11 @@ class CalDAVCalendarService:
         """Write a confirmed proposal (SPEC 10.3). Returns the href (create/update) or "".
         An ETag mismatch, or a 412 from the server, raises CalDAVError(status=412)."""
         now = datetime.now(timezone.utc)
+        # Re-checked here: the config may have changed since the proposal was made.
+        if proposal.action == "create" or proposal.target is None:
+            self._check_writable(proposal.calendar)
+        else:
+            self._check_writable(self._calendar_for_target(proposal.target))
         if proposal.action == "create":
             proposal.event.created_by = str(confirmed_by)
             if proposal.event.attendees and proposal.event.organizer is None:

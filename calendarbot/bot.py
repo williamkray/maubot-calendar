@@ -41,6 +41,27 @@ EXPIRED = "⌛ Expired. Ask me again if you still want it."
 STALE = "⚠️ This event changed since I proposed this; ask me again."
 
 
+def _name_list(v, log=None) -> list[str]:
+    """Config value that should be a list of strings: tolerate missing/null/a single string."""
+    if v is None:
+        return []
+    if isinstance(v, str):
+        v = v.split(",")
+    elif not isinstance(v, (list, tuple, set)):
+        (log.warning if log else (lambda *a: None))("ignoring config value %r: expected a list of calendar names", v)
+        return []
+    out = []
+    for x in v:
+        if x is None:
+            continue
+        if not isinstance(x, str):
+            (log.warning if log else (lambda *a: None))("ignoring non-string calendar name %r in config", x)
+            continue
+        if x.strip():
+            out.append(x.strip())
+    return out
+
+
 class Config(BaseProxyConfig):
     def do_update(self, helper: ConfigUpdateHelper) -> None:
         for key in CONFIG_KEYS:
@@ -121,7 +142,8 @@ class CalendarBot(Plugin):
         service = CalDAVCalendarService(client, cd.get("default_calendar", "") or "",
                                         self.config["timezone"] or "", self.log,
                                         organizer_email=self.config["organizer_email"] or "",
-                                        organizer_name=self.config["organizer_name"] or "")
+                                        organizer_name=self.config["organizer_name"] or "",
+                                        read_only_calendars=_name_list(cd.get("read_only_calendars"), self.log))
         try:
             await service.refresh()
         except Exception as e:
@@ -726,6 +748,8 @@ class CalendarBot(Plugin):
         lines = []
         for c in s.calendars():
             mark = " **(default)**" if c.url == default.url else ""
+            if s.is_read_only(c):
+                mark += " (read-only)"
             lines.append(f"- {c.name} (`{calendar_slug(c)}`), timezone: {c.tz or 'not set'}{mark}")
         lines.append(f"\nResolved timezone: `{s.tz_name}` (source: {s.tz_source})")
         await self._cmd(evt, "\n".join(lines))

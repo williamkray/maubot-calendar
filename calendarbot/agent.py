@@ -29,6 +29,8 @@ class CalendarService(Protocol):
     def calendars(self) -> list[Calendar]: ...
     def default_calendar(self) -> Calendar: ...
     def get_calendar(self, name_or_slug: Optional[str]) -> Optional[Calendar]: ...  # None/"" -> default
+    def is_read_only(self, cal: Calendar) -> bool: ...
+    def calendar_for_href(self, href: str) -> Optional[Calendar]: ...  # None = unknown: fail closed
     async def find_events(self, start: datetime, end: datetime, query: Optional[str] = None,
                           calendar: Optional[str] = None) -> list[EventInstance]: ...
     def event_id(self, inst: EventInstance) -> str: ...
@@ -52,7 +54,7 @@ _ATTENDEE_ITEM = {"type": "object", "properties": {
 
 
 TOOLS: list[dict] = [
-    _fn("list_calendars", "List the available calendars (name, timezone, which is the default).",
+    _fn("list_calendars", "List the available calendars (name, timezone, which is the default, and whether 'read_only').",
         {}, []),
     _fn("find_events", "Search events in a time range.", {
         "start": {"type": "string", "description": "ISO 8601 start"},
@@ -218,6 +220,8 @@ _RULES = (
     "'reminders' (minutes before start) from find_events and include the ones to keep; [] removes "
     "them all. If a result shows 'other_alarms', those alarms (set in another app) are also "
     "replaced.\n"
+    "Calendars marked read_only may be searched and used for conflicts and answers, but never "
+    "propose events into them, and don't offer to edit or delete their events.\n"
     "Use find_events to answer questions about the schedule. Use ISO 8601 local times (no offset) "
     "plus the timezone argument when the event is in a different timezone than the calendar "
     "default. Be concise.\n"
@@ -240,6 +244,7 @@ def build_system_prompt(bot_name: str, now: datetime, service: CalendarService,
     default = service.default_calendar()
     cals = ", ".join(
         f'"{c.name}"' + (" (default)" if c.url == default.url else "")
+        + (" (read-only)" if service.is_read_only(c) else "")
         for c in service.calendars())
     parts = [
         f"You are {bot_name}, a calendar assistant in a Matrix chat room.",
@@ -353,9 +358,14 @@ class Agent:
 
     def _list_calendars(self) -> dict:
         default = self.service.default_calendar()
-        return {"calendars": [{"name": c.name, "timezone": c.tz or self.service.tz_name,
-                               "default": c.url == default.url}
-                              for c in self.service.calendars()]}
+        out = []
+        for c in self.service.calendars():
+            d = {"name": c.name, "timezone": c.tz or self.service.tz_name,
+                 "default": c.url == default.url}
+            if self.service.is_read_only(c):
+                d["read_only"] = True
+            out.append(d)
+        return {"calendars": out}
 
     def _cal_tz(self):
         tz = get_tz(self.service.tz_name)
@@ -484,9 +494,14 @@ class Agent:
                              on_propose: ProposeCallback, allowed: set = frozenset()) -> dict:
         title, location, description = self._check_text(args)
         location, description = location or "", description or ""
+        if all(self.service.is_read_only(c) for c in self.service.calendars()):
+            raise _ToolError("all calendars are read-only for this bot; nothing can be created")
         cal = self.service.get_calendar(args.get("calendar") or None)
         if cal is None:
             raise _ToolError(f"unknown calendar: {args.get('calendar')!r}")
+        if self.service.is_read_only(cal):
+            raise _ToolError(f"calendar '{cal.name}' is read-only for this bot; "
+                             "choose another calendar")
         tz, tzid, _ = self._tz_arg(args.get("timezone"))
         reminders = self._reminders(args.get("reminders_minutes"))
         attendees = self._check_attendees(args.get("attendees"), allowed)
@@ -546,7 +561,7 @@ class Agent:
 
         conflicts: list[EventInstance] = []
         try:
-            conflicts = list(await self.service.find_events(q_start, q_end, None, cal.name))
+            conflicts = list(await self.service.find_events(q_start, q_end, None, None))
         except Exception as e:
             self.log.warning("conflict lookup failed: %r", e)
         proposal = Proposal(event=event, calendar=cal, conflicts=conflicts, requester=requester,
@@ -588,7 +603,17 @@ class Agent:
         return tzid
 
     def _target_calendar(self, ref: EventRef) -> Calendar:
-        return self.service.get_calendar(ref.calendar) or self.service.default_calendar()
+        cal = self.service.calendar_for_href(ref.href)
+        if cal is None:
+            raise _ToolError("can't tell which calendar this event is on; try `!cal refresh`")
+        return cal
+
+    def _check_target_writable(self, ref: EventRef) -> Calendar:
+        cal = self._target_calendar(ref)
+        if self.service.is_read_only(cal):
+            raise _ToolError(f"event is on read-only calendar '{cal.name}'; "
+                             "it can't be changed from here")
+        return cal
 
     @staticmethod
     def _snapshot_event(b: EventInstance) -> NewEvent:
@@ -662,6 +687,7 @@ class Agent:
     async def _propose_update(self, args: dict, requester: str,
                               on_propose: ProposeCallback, allowed: set = frozenset()) -> dict:
         ref, inst = self._resolve_target(args)
+        self._check_target_writable(ref)
         title, location, description = self._check_text(args, with_title=False)
         tz, tzid, explicit_tz = self._tz_arg(args.get("timezone"))
         dur = self._duration(args)
@@ -725,7 +751,7 @@ class Agent:
                 or ch.shift is not None or ch.duration is not None:
             try:
                 found = await self.service.find_events(
-                    self._as_dt(after_s, tz), self._as_dt(after_e, tz), None, cal.name)
+                    self._as_dt(after_s, tz), self._as_dt(after_e, tz), None, None)
                 conflicts = [c for c in found if c.uid != ref.uid]
             except Exception as e:
                 self.log.warning("conflict lookup failed: %r", e)
@@ -815,6 +841,7 @@ class Agent:
     async def _propose_delete(self, args: dict, requester: str,
                               on_propose: ProposeCallback, allowed: set = frozenset()) -> dict:
         ref, inst = self._resolve_target(args)
+        self._check_target_writable(ref)
         scope = args.get("scope")
         if scope is not None and scope not in ("occurrence", "series"):
             raise _ToolError("scope must be 'occurrence' or 'series'")

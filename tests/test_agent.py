@@ -44,6 +44,16 @@ class FakeService:
         self.ics = {}           # uid -> full ics override
         self.extra = {}         # uid -> extra VEVENT lines (e.g. ATTENDEE)
         self.stale = False
+        self.read_only = set()  # calendar names
+        self.read_only_urls = set()
+        self.cals = [PERSONAL, WORK]
+
+    def is_read_only(self, cal):
+        return cal.name in self.read_only or cal.url in self.read_only_urls
+
+    def calendar_for_href(self, href):
+        hits = [c for c in self.cals if href.startswith(c.url)]
+        return max(hits, key=lambda c: len(c.url), default=None)
 
     def event_id(self, inst):
         return event_id(inst)
@@ -58,7 +68,7 @@ class FakeService:
         return instance, self.ics.get(ref.uid) or make_ics(instance, self.extra.get(ref.uid, [])), self.etag
 
     def calendars(self):
-        return [PERSONAL, WORK]
+        return list(self.cals)
 
     def default_calendar(self):
         return PERSONAL
@@ -1058,3 +1068,99 @@ async def test_update_reminders_same_set_is_not_a_change():
     res, rec = await run_with(svc, [("propose_update", {"event_id": evs[0]["id"], "title": "y",
                                                          "reminders_minutes": []})])
     assert rec.proposals[0].changes.reminders is None
+
+
+# ------------------------------------------------------------------ v0.4
+
+async def test_create_conflicts_look_across_all_calendars():
+    other = dentist(uid="w1", summary="Board", calendar="Work", href="https://x/w/w1.ics")
+    svc = FakeService([other])
+    args = {"title": "X", "start": "2026-12-22T15:00", "calendar": "Personal"}
+    res, rec = await run_with(svc, [("propose_event", args)])
+    assert svc.find_calls[-1][3] is None
+    assert rec.proposals[0].conflicts == [other]
+    assert len(res[0]["conflicts"]) == 1
+
+
+async def test_update_does_not_conflict_with_itself_and_looks_across_calendars():
+    svc = FakeService()
+    evs = await found(svc, dentist())
+    other = dentist(uid="w1", summary="Board", calendar="Work", href="https://x/w/w1.ics")
+    svc.events = [dentist(), other]
+    args = {"event_id": evs[0]["id"], "start": "2026-12-22T15:30:00"}
+    _, rec = await run_with(svc, [("propose_update", args)])
+    assert svc.find_calls[-1][3] is None
+    assert [c.uid for c in rec.proposals[0].conflicts] == ["w1"]
+
+
+async def test_list_calendars_flags_read_only():
+    svc = FakeService()
+    svc.read_only = {"Work"}
+    res, _ = await run_with(svc, [("list_calendars", {})])
+    cals = {c["name"]: c for c in res[0]["calendars"]}
+    assert cals["Work"]["read_only"] is True and "read_only" not in cals["Personal"]
+
+
+async def test_propose_event_refuses_read_only_calendar():
+    svc = FakeService()
+    for extra in ({"calendar": "Work"}, {}):  # explicit and default
+        svc.read_only = {"Work"} if extra else {"Personal"}
+        args = {"title": "X", "start": "2026-12-22T15:00", **extra}
+        res, rec = await run_with(svc, [("propose_event", args)])
+        name = "Work" if extra else "Personal"
+        assert res[0]["error"] == f"calendar '{name}' is read-only for this bot; choose another calendar"
+        assert not rec.proposals
+
+
+async def test_propose_update_and_delete_refuse_read_only_event():
+    svc = FakeService()
+    evs = await found(svc, dentist(calendar="Work", href="https://x/w/d1.ics"))
+    svc.read_only = {"Work"}
+    msg = "event is on read-only calendar 'Work'; it can't be changed from here"
+    res, rec = await run_with(svc, [("propose_update", {"event_id": evs[0]["id"], "title": "Z"}),
+                                    ("propose_delete", {"event_id": evs[0]["id"]})])
+    assert res[0]["error"] == msg and res[1]["error"] == msg and not rec.proposals
+
+
+def test_system_prompt_mentions_read_only():
+    assert "read_only" in build_system_prompt("Bot", NOW, FakeService())
+
+
+async def test_read_only_resolved_by_href_not_name():
+    work2 = Calendar("https://x/w2/", "Work")  # same displayname as WORK, but read-only
+    svc = FakeService()
+    svc.cals = [PERSONAL, WORK, work2]
+    svc.read_only_urls = {work2.url}
+    evs = await found(svc, dentist(calendar="Work", href="https://x/w2/d1.ics"))
+    msg = "event is on read-only calendar 'Work'; it can't be changed from here"
+    res, rec = await run_with(svc, [("propose_update", {"event_id": evs[0]["id"], "title": "Z"}),
+                                    ("propose_delete", {"event_id": evs[0]["id"]})])
+    assert res[0]["error"] == msg and res[1]["error"] == msg and not rec.proposals
+    # the writable same-named calendar still works
+    evs = await found(svc, dentist(calendar="Work", href="https://x/w/d1.ics"))
+    res, rec = await run_with(svc, [("propose_update", {"event_id": evs[0]["id"], "title": "Z"})])
+    assert rec.proposals and rec.proposals[0].calendar is WORK
+
+
+async def test_href_matching_no_calendar_is_refused():
+    svc = FakeService()
+    evs = await found(svc, dentist(calendar="Work", href="https://elsewhere/zz/d1.ics"))
+    res, rec = await run_with(svc, [("propose_update", {"event_id": evs[0]["id"], "title": "Z"}),
+                                    ("propose_delete", {"event_id": evs[0]["id"]})])
+    for r in res[:2]:
+        assert "can't tell which calendar" in r["error"]
+    assert not rec.proposals
+
+
+async def test_system_prompt_marks_read_only_calendar():
+    svc = FakeService()
+    svc.read_only = {"Work"}
+    prompt = build_system_prompt("Bot", NOW, svc)
+    assert '"Work" (read-only)' in prompt and '"Personal" (default)' in prompt
+
+
+async def test_propose_event_all_read_only():
+    svc = FakeService()
+    svc.read_only = {"Work", "Personal"}
+    res, rec = await run_with(svc, [("propose_event", {"title": "X", "start": "2026-12-22T15:00"})])
+    assert res[0]["error"] == "all calendars are read-only for this bot; nothing can be created"

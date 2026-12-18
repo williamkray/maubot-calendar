@@ -310,3 +310,35 @@ def test_update_card_other_alarms_warning():
 def test_update_card_no_reminder_line_when_unchanged():
     plain = _rem_card(EventChanges(title="X"), reminders=[10], other_alarms=1)
     assert "Reminders" not in plain and "other alarm" not in plain
+
+
+def test_conflict_line_names_other_calendar_only():
+    same = EventInstance("u", "Same", datetime(2026, 12, 22, 15, tzinfo=DEN),
+                         datetime(2026, 12, 22, 16, tzinfo=DEN), calendar="Personal")
+    other = EventInstance("v", "Other", datetime(2026, 12, 22, 15, tzinfo=DEN),
+                          datetime(2026, 12, 22, 16, tzinfo=DEN), calendar="Work")
+    allday = EventInstance("w", "Trip", date(2026, 12, 22), date(2026, 12, 23), all_day=True,
+                           calendar="Work")
+    plain, _ = render_card(prop(timed(DEN, "America/Denver"), [same, other, allday]),
+                           "America/Denver")
+    assert "Other (" in plain and plain.count("(on Work)") == 2 and "(on Personal)" not in plain
+
+
+def test_conflict_times_shown_in_card_zone():
+    from datetime import timezone
+    utc = EventInstance("u", "Planning", datetime(2026, 12, 19, 17, tzinfo=timezone.utc),
+                        datetime(2026, 12, 19, 18, tzinfo=timezone.utc), calendar="Office")
+    plain, _ = render_card(prop(timed(DEN, "America/Denver"), [utc]), "America/Denver")
+    assert "Planning (Sat 2026-12-19 10:00–11:00) (on Office)" in plain
+
+
+def test_conflict_line_same_name_different_calendar_by_url():
+    from calendarbot.cards import _conflict_line
+    from calendarbot.models import Calendar
+    tgt = Calendar("http://h/u/a/", "Work")
+    c = EventInstance("u", "X", datetime(2026, 12, 22, 15, tzinfo=DEN),
+                      datetime(2026, 12, 22, 16, tzinfo=DEN), calendar="Work")
+    c.calendar_url = "http://h/u/b/"
+    assert "(on Work)" in _conflict_line(c, tgt)
+    c.calendar_url = "http://h/u/a/"
+    assert "(on " not in _conflict_line(c, tgt)

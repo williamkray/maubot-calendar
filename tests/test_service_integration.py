@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta
 
 from calendarbot.caldav import CalDAVClient, CalDAVError
 from calendarbot.models import Attendee, EventChanges, NewEvent, Proposal
-from calendarbot.service import CalDAVCalendarService, event_id
+from calendarbot.service import CalDAVCalendarService, calendar_slug, event_id
 from calendarbot.tz import get_tz
 
 from .test_caldav_integration import AUTH, http, cal_url  # noqa: F401  (fixtures)
@@ -166,3 +166,41 @@ async def test_attendees_create_update_roundtrip(http, cal_url):  # noqa: F811
         assert "ORGANIZER" in await r.text()  # kept so the server can send cancellations
     p = await _target(service, event_id(evs[0]), scope="series", action="delete")
     await service.apply(p, "@t:example.org")
+
+
+async def test_read_only_calendar_and_cross_calendar_find(http, cal_url):  # noqa: F811
+    import uuid
+    from .test_caldav_integration import BASE, MKCALENDAR
+    url2 = f"{BASE}test/{uuid.uuid4().hex}/"
+    hdr = {"Content-Type": "application/xml; charset=utf-8"}
+    slim = MKCALENDAR.split("<C:calendar-timezone>")[0] + "</prop></set></C:mkcalendar>"
+    async with http.request("MKCALENDAR", url2, data=slim.encode(), auth=AUTH, headers=hdr) as r:
+        assert r.status == 201
+    try:
+        slug1, slug2 = cal_url.rstrip("/").rsplit("/", 1)[-1], url2.rstrip("/").rsplit("/", 1)[-1]
+        mk = lambda ro: CalDAVCalendarService(  # noqa: E731
+            CalDAVClient(http, f"{BASE}test/", "test", "test"), "", "America/Denver", None,
+            read_only_calendars=ro)
+        seed = mk([])
+        await seed.refresh()
+        cals = {calendar_slug(c): c for c in seed.calendars()}
+        ev = NewEvent("Shared slot", datetime(2027, 5, 4, 10, tzinfo=DEN),
+                      datetime(2027, 5, 4, 11, tzinfo=DEN), tzid="America/Denver")
+        await seed.create(ev, cals[slug2])
+
+        service = mk([slug2])
+        await service.refresh()
+        ro = cals[slug2]
+        assert service.is_read_only(ro) and not service.is_read_only(cals[slug1])
+        # reads work, across calendars
+        found = await service.find_events(datetime(2027, 5, 4, tzinfo=DEN), datetime(2027, 5, 5, tzinfo=DEN))
+        assert [e.summary for e in found] == ["Shared slot"] and found[0].calendar == ro.name
+        # writes to it are refused, and nothing is created
+        with pytest.raises(CalDAVError, match="read-only"):
+            await service.apply(Proposal(event=ev, calendar=ro, uid="x@calendaragent"), "@t:x")
+        assert len(await service.find_events(datetime(2027, 5, 4, tzinfo=DEN),
+                                             datetime(2027, 5, 5, tzinfo=DEN))) == 1
+        await service.apply(Proposal(event=ev, calendar=cals[slug1], uid="y@calendaragent"), "@t:x")
+    finally:
+        async with http.request("DELETE", url2, auth=AUTH) as r:
+            assert r.status in (200, 204)

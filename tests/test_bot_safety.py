@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from calendarbot.bot import CalendarBot, Pending
+from calendarbot.bot import CalendarBot, Pending, _name_list
 from calendarbot.models import Proposal
 
 pytest.importorskip("maubot")
@@ -158,3 +158,22 @@ async def test_get_context_trims_reply_fallback_on_thread_events():
     assert out == [{"role": "assistant", "content": "proposal"},
                    {"role": "user", "content": "@u:x: invite bob@x.com"}]
     assert not any("evil" in m["content"] for m in out)
+
+
+@pytest.mark.parametrize("v,want", [(None, []), ("", []), ("Work", ["Work"]), (["A", " b ", None, ""], ["A", "b"]),
+                                    ([], []), (5, []), ("A, b ,,C", ["A", "b", "C"]),
+                                    ({"a": 1}, []), (True, []), (["A", 3, True], ["A"])])
+def test_read_only_calendars_parsing(v, want):
+    assert _name_list(v) == want
+
+
+def test_name_list_warns_on_ignored_values():
+    import logging
+    msgs = []
+
+    class L:
+        def warning(self, fmt, *a):
+            msgs.append(fmt % a)
+    assert _name_list({"a": 1}, L()) == [] and _name_list(7, L()) == []
+    assert _name_list(["A", 3], L()) == ["A"]
+    assert len(msgs) == 3

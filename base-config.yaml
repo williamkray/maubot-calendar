@@ -70,6 +70,11 @@ caldav:
   # Displayname or URL slug of the calendar new events go to by default.
   # Blank = the first calendar found.
   default_calendar: ''
+  # Displaynames or URL slugs of calendars the bot may read (search, conflicts,
+  # agenda) but never create, edit or delete events on, e.g. a work calendar
+  # managed elsewhere. If the default calendar is listed here, the first
+  # writable calendar is used as the default instead.
+  read_only_calendars: []
 
 # IANA timezone override (e.g. America/Denver). Blank = use the calendar's own
 # timezone if it advertises one, otherwise UTC (with a warning in the log).
