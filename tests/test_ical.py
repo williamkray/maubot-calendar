@@ -624,3 +624,735 @@ def test_total_iteration_budget(monkeypatch):
     ics = vcal("BEGIN:VEVENT\r\nUID:a\r\nDTSTART:20260101T000000Z\r\nDTEND:20260101T000100Z\r\n"
                "RRULE:FREQ=MINUTELY\r\nSUMMARY:a\r\nEND:VEVENT")
     assert len(parse(ics, window=WIDE)) <= 10
+
+
+# ------------------------------------------------------------------ v0.2: build (rrule/reminders)
+
+from calendarbot.models import EventChanges  # noqa: E402
+
+STAMP2 = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
+LATER = datetime(2026, 12, 18, 9, 30, 15, tzinfo=UTC)
+
+
+def lines_of(ics):
+    return ical._unfold(ics)
+
+
+def test_build_rrule_and_reminders():
+    ev = NewEvent(title="Standup, daily", start=datetime(2026, 12, 22, 9, tzinfo=DEN),
+                  end=datetime(2026, 12, 22, 9, 30, tzinfo=DEN), tzid="America/Denver",
+                  rrule="FREQ=WEEKLY;BYDAY=MO,WE", reminders=[0, 10, 60, 120, 1440, 2880, 90])
+    out = ical.build_event(ev, "u1", STAMP2)
+    ls = lines_of(out)
+    assert "RRULE:FREQ=WEEKLY;BYDAY=MO,WE" in ls
+    assert [x for x in ls if x.startswith("TRIGGER")] == [
+        "TRIGGER:PT0M", "TRIGGER:-PT10M", "TRIGGER:-PT1H", "TRIGGER:-PT2H", "TRIGGER:-P1D",
+        "TRIGGER:-P2D", "TRIGGER:-PT90M"]
+    assert ls.count("BEGIN:VALARM") == 7 and ls.count("END:VALARM") == 7
+    i = ls.index("BEGIN:VALARM")
+    assert ls[i:i + 5] == ["BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:Standup\\, daily",
+                           "TRIGGER:PT0M", "END:VALARM"]
+    # alarms are inside the VEVENT
+    assert ls.index("END:VALARM") < ls.index("END:VEVENT")
+    got = parse(out)
+    assert got and got[0].recurring and got[0].rrule == "FREQ=WEEKLY;BYDAY=MO,WE"
+
+
+def test_build_without_rrule_has_none():
+    ev = NewEvent(title="x", start=date(2026, 12, 22), end=date(2026, 12, 23), all_day=True)
+    out = ical.build_event(ev, "u", STAMP2)
+    assert "RRULE" not in out and "VALARM" not in out
+    assert parse(out)[0].rrule == ""
+
+
+def test_parse_rrule_on_override_instances():
+    ics = vcal("BEGIN:VEVENT", "UID:a", "DTSTART:20261201T100000Z", "DTEND:20261201T110000Z",
+               "SUMMARY:m", "RRULE:FREQ=DAILY;COUNT=3", "END:VEVENT",
+               "BEGIN:VEVENT", "UID:a", "RECURRENCE-ID:20261202T100000Z",
+               "DTSTART:20261202T120000Z", "DTEND:20261202T130000Z", "SUMMARY:moved",
+               "END:VEVENT")
+    got = parse(ics)
+    assert len(got) == 3 and all(i.rrule == "FREQ=DAILY;COUNT=3" for i in got)
+
+
+# ------------------------------------------------------------------ v0.2: rrule_from_spec
+
+
+def test_spec_weekly_byday_interval_count():
+    r = ical.rrule_from_spec({"freq": "weekly", "interval": 2, "by_weekday": ["MO", "WE"],
+                              "count": 6}, datetime(2026, 12, 21, 9, tzinfo=DEN))
+    assert r == "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;COUNT=6"
+    ev = NewEvent(title="t", start=datetime(2026, 12, 21, 9, tzinfo=DEN),
+                  end=datetime(2026, 12, 21, 10, tzinfo=DEN), tzid="America/Denver", rrule=r)
+    got = parse(ical.build_event(ev, "u", STAMP2), DEN)
+    assert [i.start.date() for i in got] == [
+        date(2026, 12, 21), date(2026, 12, 23), date(2027, 1, 4), date(2027, 1, 6),
+        date(2027, 1, 18), date(2027, 1, 20)]
+
+
+def test_spec_interval_one_omitted_and_monthday():
+    assert ical.rrule_from_spec({"freq": "DAILY", "interval": 1}, date(2026, 1, 1)) == "FREQ=DAILY"
+    assert ical.rrule_from_spec({"freq": "monthly", "by_monthday": [15, -1]},
+                                date(2026, 1, 1)) == "FREQ=MONTHLY;BYMONTHDAY=15,-1"
+
+
+def test_spec_until_timed_denver_is_end_of_local_day_utc():
+    start = datetime(2026, 12, 21, 9, tzinfo=DEN)
+    r = ical.rrule_from_spec({"freq": "daily", "until": "2026-12-24"}, start)
+    assert r == "FREQ=DAILY;UNTIL=20261225T065959Z"  # MST = UTC-7
+    ev = NewEvent(title="t", start=start, end=start + timedelta(hours=1),
+                  tzid="America/Denver", rrule=r)
+    got = parse(ical.build_event(ev, "u", STAMP2), DEN)
+    assert [i.start.date() for i in got] == [date(2026, 12, d) for d in (21, 22, 23, 24)]
+
+
+def test_spec_until_all_day_is_date():
+    r = ical.rrule_from_spec({"freq": "daily", "until": "2026-12-23"}, date(2026, 12, 21))
+    assert r == "FREQ=DAILY;UNTIL=20261223"
+    ev = NewEvent(title="t", start=date(2026, 12, 21), end=date(2026, 12, 22), all_day=True,
+                  rrule=r)
+    got = parse(ical.build_event(ev, "u", STAMP2))
+    assert [i.start for i in got] == [date(2026, 12, d) for d in (21, 22, 23)]
+
+
+@pytest.mark.parametrize("names,expect", [
+    (["monday"], "MO"), (["Mon"], "MO"), (["MO"], "MO"), (["mo"], "MO"),
+    (["Tuesday", "thu", "SU"], "TU,TH,SU"), (["Mon", "monday"], "MO"),
+])
+def test_spec_weekday_normalization(names, expect):
+    assert ical.rrule_from_spec({"freq": "weekly", "by_weekday": names},
+                                date(2026, 1, 1)) == f"FREQ=WEEKLY;BYDAY={expect}"
+
+
+@pytest.mark.parametrize("spec", [
+    {"freq": "hourly"}, {}, {"freq": ""}, {"freq": "daily", "count": 3, "until": "2027-01-01"},
+    {"freq": "daily", "interval": 0}, {"freq": "daily", "interval": -2},
+    {"freq": "daily", "interval": "x"}, {"freq": "weekly", "by_weekday": ["funday"]},
+    {"freq": "daily", "count": 1001}, {"freq": "daily", "count": 0},
+    {"freq": "daily", "until": "tomorrow"}, {"freq": "daily", "until": "2020-01-01"},
+    {"freq": "monthly", "by_monthday": [0]}, {"freq": "monthly", "by_monthday": [32]},
+    {"freq": "weekly", "by_monthday": [1]},
+])
+def test_spec_errors(spec):
+    with pytest.raises(ValueError):
+        ical.rrule_from_spec(spec, datetime(2026, 12, 21, 9, tzinfo=DEN))
+
+
+def test_spec_count_max_ok():
+    assert ical.rrule_from_spec({"freq": "daily", "count": 1000},
+                                date(2026, 1, 1)).endswith("COUNT=1000")
+
+
+# ------------------------------------------------------------------ v0.2: describe_rrule
+
+
+@pytest.mark.parametrize("rule,text", [
+    ("FREQ=YEARLY", "yearly"),
+    ("FREQ=DAILY;COUNT=10", "daily, 10 times"),
+    ("FREQ=DAILY;COUNT=1", "daily, once"),
+    ("FREQ=MONTHLY;BYMONTHDAY=15", "monthly on day 15"),
+    ("FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;UNTIL=20270301", "every 2 weeks on Mon, Wed until Mon 2027-03-01"),
+    ("FREQ=WEEKLY;BYDAY=TU", "weekly on Tue"),
+    ("FREQ=MONTHLY;BYDAY=1MO", "monthly on 1st Mon"),
+    ("FREQ=MONTHLY;BYDAY=-1FR", "monthly on last Fri"),
+    ("FREQ=MONTHLY;BYMONTHDAY=-1", "monthly on the last day"),
+    ("FREQ=DAILY;INTERVAL=3", "every 3 days"),
+    ("RRULE:FREQ=YEARLY;BYMONTH=3", "yearly in Mar"),
+    ("freq=weekly;byday=mo", "weekly on Mon"),
+])
+def test_describe_rrule(rule, text):
+    assert ical.describe_rrule(rule) == text
+
+
+def test_describe_until_utc_end_of_denver_day():
+    assert ical.describe_rrule("FREQ=DAILY;UNTIL=20261225T065959Z") == "daily until Thu 2026-12-24"
+    assert ical.describe_rrule("FREQ=DAILY;UNTIL=20261225T065959Z", DEN) == \
+        "daily until Thu 2026-12-24"
+    assert ical.describe_rrule("FREQ=DAILY;UNTIL=20261224T225959Z") == "daily until Thu 2026-12-24"
+
+
+@pytest.mark.parametrize("junk", ["", "garbage", "FREQ=", "FREQ=HOURLY", "FREQ=DAILY;COUNT=x",
+                                  "FREQ=WEEKLY;BYDAY=XX", ";;;", "FREQ=DAILY;INTERVAL=0",
+                                  "FREQ=DAILY;UNTIL=zzz", None, 42])
+def test_describe_rrule_garbage_falls_back(junk):
+    out = ical.describe_rrule(junk)
+    assert out == (junk if isinstance(junk, str) else "")
+
+
+# ------------------------------------------------------------------ v0.2: update_event
+
+RADICALE = (
+    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Radicale//\r\n"
+    "BEGIN:VTIMEZONE\r\nTZID:America/Denver\r\nBEGIN:STANDARD\r\nDTSTART:19701101T020000\r\n"
+    "TZOFFSETFROM:-0600\r\nTZOFFSETTO:-0700\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n"
+    "BEGIN:VEVENT\r\nUID:rad-1\r\nDTSTAMP:20261201T000000Z\r\nSEQUENCE:3\r\n"
+    "DTSTART;TZID=America/Denver:20261221T090000\r\n"
+    "DTEND;TZID=America/Denver:20261221T100000\r\n"
+    "SUMMARY:Planning\r\nLOCATION:Room 1\r\nDESCRIPTION:Quarterly planning meeting with the whole "
+    "team, bring slides\\, notes and a really long agenda so this line folds\r\n"
+    "RRULE:FREQ=WEEKLY;BYDAY=MO\r\n"
+    "ORGANIZER;CN=Alice:mailto:alice@example.com\r\n"
+    "ATTENDEE;CN=Bob;PARTSTAT=ACCEPTED;X-NUM-GUESTS=0:mailto:bob@example.com\r\n"
+    "X-CUSTOM;FOO=bar:keep me\r\n"
+    "BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Planning\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\n"
+    "END:VEVENT\r\n"
+    "BEGIN:VEVENT\r\nUID:rad-1\r\nRECURRENCE-ID;TZID=America/Denver:20261228T090000\r\n"
+    "DTSTART;TZID=America/Denver:20261228T110000\r\n"
+    "DTEND;TZID=America/Denver:20261228T120000\r\nSUMMARY:Planning (moved)\r\n"
+    "SEQUENCE:1\r\nEND:VEVENT\r\n"
+    "END:VCALENDAR\r\n"
+)
+
+
+def vevent_lines(ics, n=0):
+    """Unfolded lines of the n-th VEVENT block (including nested)."""
+    out, cur, depth = [], None, 0
+    for ln in lines_of(ics):
+        if ln == "BEGIN:VEVENT":
+            cur = [ln]
+        elif ln == "END:VEVENT":
+            cur.append(ln)
+            out.append(cur)
+            cur = None
+        elif cur is not None:
+            cur.append(ln)
+    return out[n]
+
+
+def test_update_preserves_everything_else_radicale():
+    out = ical.update_event(RADICALE, "rad-1", EventChanges(title="Planning v2"), LATER)
+    before, after = lines_of(RADICALE), lines_of(out)
+    changed = {"SUMMARY:Planning", "DTSTAMP:20261201T000000Z", "SEQUENCE:3"}
+    assert [x for x in before if x not in changed] == \
+        [x for x in after if x not in {"SUMMARY:Planning v2", "DTSTAMP:20261218T093015Z",
+                                       "SEQUENCE:4", "LAST-MODIFIED:20261218T093015Z"}]
+    for needle in ("SUMMARY:Planning v2", "SEQUENCE:4", "DTSTAMP:20261218T093015Z",
+                   "LAST-MODIFIED:20261218T093015Z",
+                   "ATTENDEE;CN=Bob;PARTSTAT=ACCEPTED;X-NUM-GUESTS=0:mailto:bob@example.com",
+                   "ORGANIZER;CN=Alice:mailto:alice@example.com", "X-CUSTOM;FOO=bar:keep me",
+                   "TRIGGER:-PT15M", "RECURRENCE-ID;TZID=America/Denver:20261228T090000",
+                   "SUMMARY:Planning (moved)"):
+        assert needle in after
+    assert out.endswith("\r\n") and "\n" not in out.replace("\r\n", "")
+    assert all(len(p.encode()) <= 75 for p in out.split("\r\n"))
+    # only one VTIMEZONE (already present), RRULE kept, override untouched
+    assert after.count("BEGIN:VTIMEZONE") == 1 and "RRULE:FREQ=WEEKLY;BYDAY=MO" in after
+    assert vevent_lines(out, 1) == vevent_lines(RADICALE, 1)
+    got = parse(out, DEN, W((2026, 12, 1), (2027, 1, 5)))
+    assert any(i.summary == "Planning v2" for i in got)
+
+
+def test_update_only_touches_master_alarm_props_untouched():
+    out = ical.update_event(RADICALE, "rad-1", EventChanges(location="Room 2"), LATER)
+    ev = vevent_lines(out, 0)
+    assert "LOCATION:Room 2" in ev
+    assert ev.index("BEGIN:VALARM") < ev.index("TRIGGER:-PT15M") < ev.index("END:VALARM")
+    # the VALARM's own DESCRIPTION must not be changed by a description edit
+    out2 = ical.update_event(RADICALE, "rad-1", EventChanges(description="new"), LATER)
+    ev2 = vevent_lines(out2, 0)
+    assert "DESCRIPTION:new" in ev2 and "DESCRIPTION:Planning" in ev2
+    assert sum(1 for x in ev2 if x.startswith("DESCRIPTION")) == 2
+
+
+SOGO = (
+    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Inverse inc./SOGo 5.8//EN\r\n"
+    "X-WR-CALNAME:Personal\r\n"
+    "BEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\nX-LIC-LOCATION:Europe/Berlin\r\n"
+    "BEGIN:DAYLIGHT\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nTZNAME:CEST\r\n"
+    "DTSTART:19700329T020000\r\nRRULE:FREQ=YEARLY;BYDAY=-1SU;BYMONTH=3\r\nEND:DAYLIGHT\r\n"
+    "BEGIN:STANDARD\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nTZNAME:CET\r\n"
+    "DTSTART:19701025T030000\r\nRRULE:FREQ=YEARLY;BYDAY=-1SU;BYMONTH=10\r\nEND:STANDARD\r\n"
+    "END:VTIMEZONE\r\n"
+    "BEGIN:VEVENT\r\nUID:sogo-1\r\nSUMMARY:Dentist\r\nCLASS:PUBLIC\r\n"
+    "X-SOGO-SEND-APPOINTMENT-NOTIFICATIONS:NO\r\nX-SOGO-COMPONENT-CREATED-BY:me\r\n"
+    "TRANSP:OPAQUE\r\nDTSTART;TZID=Europe/Berlin:20261222T150000\r\n"
+    "DTEND;TZID=Europe/Berlin:20261222T160000\r\nCREATED:20261201T080000Z\r\n"
+    "DTSTAMP:20261201T080000Z\r\nLAST-MODIFIED:20261201T080000Z\r\n"
+    "END:VEVENT\r\nEND:VCALENDAR\r\n"
+)
+
+
+def test_update_sogo_keeps_vtimezone_and_x_props():
+    berlin = get_tz("Europe/Berlin")
+    new_start = datetime(2026, 12, 23, 15, tzinfo=berlin)
+    out = ical.update_event(SOGO, "sogo-1", EventChanges(start=new_start), LATER)
+    ls = lines_of(out)
+    assert ls.count("BEGIN:VTIMEZONE") == 1
+    for x in ("X-SOGO-SEND-APPOINTMENT-NOTIFICATIONS:NO", "X-SOGO-COMPONENT-CREATED-BY:me",
+              "X-WR-CALNAME:Personal", "TRANSP:OPAQUE", "CLASS:PUBLIC", "X-LIC-LOCATION:Europe/Berlin",
+              "RRULE:FREQ=YEARLY;BYDAY=-1SU;BYMONTH=3", "CREATED:20261201T080000Z",
+              "DTSTART;TZID=Europe/Berlin:20261223T150000",
+              "DTEND;TZID=Europe/Berlin:20261223T160000", "SEQUENCE:1"):
+        assert x in ls
+    assert ls.count("LAST-MODIFIED:20261218T093015Z") == 1 and ls.count("LAST-MODIFIED:20261201T080000Z") == 0
+
+
+def test_update_move_to_new_tz_adds_vtimezone_relabels_wall_clock():
+    out = ical.update_event(SOGO, "sogo-1",
+                            EventChanges(tzid="Asia/Tokyo"), LATER)
+    ls = lines_of(out)
+    assert ls.count("BEGIN:VTIMEZONE") == 2
+    assert "TZID:Asia/Tokyo" in ls and "TZID:Europe/Berlin" in ls
+    assert "DTSTART;TZID=Asia/Tokyo:20261222T150000" in ls
+    assert "DTEND;TZID=Asia/Tokyo:20261222T160000" in ls
+    # VTIMEZONE precedes the VEVENT; Tokyo parses as such
+    assert ls.index("TZID:Asia/Tokyo") < ls.index("BEGIN:VEVENT")
+    got = parse(out)[0]
+    assert got.start == datetime(2026, 12, 22, 15, tzinfo=get_tz("Asia/Tokyo"))
+
+
+def test_update_start_and_tz_together():
+    tokyo = get_tz("Asia/Tokyo")
+    out = ical.update_event(SOGO, "sogo-1", EventChanges(
+        start=datetime(2026, 12, 24, 9, tzinfo=tokyo), tzid="Asia/Tokyo"), LATER)
+    got = parse(out)[0]
+    assert got.start == datetime(2026, 12, 24, 9, tzinfo=tokyo)
+    assert got.end - got.start == timedelta(hours=1)
+
+
+def test_update_start_only_keeps_duration():
+    ics = vcal("BEGIN:VEVENT", "UID:d", "DTSTART:20261221T100000Z", "DURATION:PT90M",
+               "SUMMARY:x", "END:VEVENT")
+    out = ical.update_event(ics, "d", EventChanges(start=datetime(2026, 12, 22, 8, tzinfo=UTC)),
+                            LATER)
+    ls = lines_of(out)
+    assert "DURATION:PT90M" not in ls
+    assert "DTSTART:20261222T080000Z" in ls and "DTEND:20261222T093000Z" in ls
+    # DTEND form with tz
+    out2 = ical.update_event(RADICALE, "rad-1", EventChanges(shift=timedelta(hours=5)), LATER)
+    ls2 = lines_of(out2)
+    assert "DTSTART;TZID=America/Denver:20261221T140000" in ls2
+    assert "DTEND;TZID=America/Denver:20261221T150000" in ls2
+
+
+def test_update_end_only_keeps_dtstart_line():
+    out = ical.update_event(RADICALE, "rad-1", EventChanges(duration=timedelta(minutes=150)), LATER)
+    ls = lines_of(out)
+    assert "DTSTART;TZID=America/Denver:20261221T090000" in ls
+    assert "DTEND;TZID=America/Denver:20261221T113000" in ls
+    assert sum(1 for x in ls if x.startswith("DTEND;TZID=America/Denver:20261221")) == 1
+
+
+def test_update_to_all_day_and_back():
+    out = ical.update_event(SOGO, "sogo-1", EventChanges(all_day=True), LATER)
+    ls = lines_of(out)
+    assert "DTSTART;VALUE=DATE:20261222" in ls and "DTEND;VALUE=DATE:20261223" in ls
+    got = parse(out)[0]
+    assert got.all_day and got.start == date(2026, 12, 22) and got.end == date(2026, 12, 23)
+    back = ical.update_event(out, "sogo-1", EventChanges(
+        all_day=False, start=datetime(2026, 12, 22, 16, tzinfo=get_tz("Europe/Berlin")),
+        tzid="Europe/Berlin"), LATER)
+    ls = lines_of(back)
+    assert "DTSTART;TZID=Europe/Berlin:20261222T160000" in ls
+    assert "DTEND;TZID=Europe/Berlin:20261222T170000" in ls
+    assert ls.count("BEGIN:VTIMEZONE") == 1
+    assert "SEQUENCE:2" in ls
+
+
+def test_update_all_day_start_date_infers_mode_and_keeps_length():
+    ics = vcal("BEGIN:VEVENT", "UID:a", "DTSTART;VALUE=DATE:20261221",
+               "DTEND;VALUE=DATE:20261224", "SUMMARY:trip", "END:VEVENT")
+    out = ical.update_event(ics, "a", EventChanges(start=date(2026, 12, 28)), LATER)
+    ls = lines_of(out)
+    assert "DTSTART;VALUE=DATE:20261228" in ls and "DTEND;VALUE=DATE:20261231" in ls
+    # all-day -> timed
+    out2 = ical.update_event(ics, "a", EventChanges(
+        all_day=False, tzid="America/Denver",
+        start=datetime(2026, 12, 21, 9, tzinfo=DEN)), LATER)
+    ls2 = lines_of(out2)
+    assert "DTSTART;TZID=America/Denver:20261221T090000" in ls2
+    assert "DTEND;TZID=America/Denver:20261221T100000" in ls2
+    assert "TZID:America/Denver" in ls2
+
+
+def test_update_clear_location_and_description():
+    out = ical.update_event(RADICALE, "rad-1",
+                            EventChanges(location="", description=""), LATER)
+    ev = vevent_lines(out, 0)
+    assert not any(x.startswith("LOCATION") for x in ev)
+    assert [x for x in ev if x.startswith("DESCRIPTION")] == ["DESCRIPTION:Planning"]  # alarm's
+    # clearing something absent is a no-op besides bookkeeping
+    out2 = ical.update_event(SOGO, "sogo-1", EventChanges(location=""), LATER)
+    assert not any(x.startswith("LOCATION") for x in lines_of(out2))
+
+
+def test_update_adds_missing_props_escaped():
+    out = ical.update_event(SOGO, "sogo-1", EventChanges(location="A, B; C"), LATER)
+    assert "LOCATION:A\\, B\\; C" in lines_of(out)
+    assert parse(out)[0].location == "A, B; C"
+
+
+def test_update_sequence_increments():
+    out = ical.update_event(RADICALE, "rad-1", EventChanges(title="a"), LATER)
+    assert "SEQUENCE:4" in vevent_lines(out, 0)
+    assert "SEQUENCE:1" in vevent_lines(out, 1)  # override untouched
+    out = ical.update_event(out, "rad-1", EventChanges(title="b"), LATER)
+    assert "SEQUENCE:5" in vevent_lines(out, 0)
+    out = ical.update_event(SOGO, "sogo-1", EventChanges(title="b"), LATER)
+    assert "SEQUENCE:1" in lines_of(out)
+    assert sum(1 for x in lines_of(out) if x.startswith("SEQUENCE")) == 1
+    assert sum(1 for x in lines_of(out) if x.startswith("DTSTAMP")) == 1
+
+
+def test_update_missing_uid_and_override_only_raises():
+    with pytest.raises(ValueError):
+        ical.update_event(RADICALE, "nope", EventChanges(title="x"), LATER)
+    with pytest.raises(ValueError):
+        ical.update_event(RADICALE, "", EventChanges(title="x"), LATER)
+    ov_only = vcal("BEGIN:VEVENT", "UID:o", "RECURRENCE-ID:20261201T100000Z",
+                   "DTSTART:20261201T110000Z", "SUMMARY:x", "END:VEVENT")
+    with pytest.raises(ValueError):
+        ical.update_event(ov_only, "o", EventChanges(title="y"), LATER)
+
+
+def test_update_unknown_tz_and_negative_range_raise():
+    with pytest.raises(ValueError):
+        ical.update_event(SOGO, "sogo-1", EventChanges(tzid="Not/AZone"), LATER)
+    with pytest.raises(ValueError):
+        ical.update_event(SOGO, "sogo-1", EventChanges(
+            end=datetime(2026, 12, 22, 10, tzinfo=get_tz("Europe/Berlin"))), LATER)
+
+
+def test_update_folded_input_roundtrip_content():
+    out = ical.update_event(RADICALE, "rad-1", EventChanges(location="x"), LATER)
+    desc = [x for x in lines_of(out) if x.startswith("DESCRIPTION:Quarterly")]
+    assert len(desc) == 1 and desc[0].endswith("so this line folds")
+
+
+def test_update_lf_input_and_multibyte_title():
+    ics = vcal("BEGIN:VEVENT", "UID:a", "DTSTART:20261221T100000Z", "DTEND:20261221T110000Z",
+               "SUMMARY:x", "END:VEVENT", crlf=False)
+    out = ical.update_event(ics, "a", EventChanges(title="é" * 60), LATER)
+    assert all(len(p.encode()) <= 75 for p in out.split("\r\n"))
+    assert parse(out)[0].summary == "é" * 60
+
+
+# ------------------------------------------------------------------ v0.2: add_exdate
+
+
+def exdate_case(dtstart_line, occurrence, extra=()):
+    ics = vcal("BEGIN:VEVENT", "UID:r", dtstart_line.split("|")[0], dtstart_line.split("|")[1],
+               "SUMMARY:s", "RRULE:FREQ=DAILY;COUNT=4", *extra, "END:VEVENT")
+    return ics, ical.add_exdate(ics, "r", occurrence, LATER)
+
+
+def test_exdate_tzid_form_and_parse_excludes():
+    out = ical.add_exdate(RADICALE, "rad-1", datetime(2026, 12, 28, 9, tzinfo=DEN), LATER)
+    ls = lines_of(out)
+    assert "EXDATE;TZID=America/Denver:20261228T090000" in ls
+    assert ls.index("EXDATE;TZID=America/Denver:20261228T090000") == \
+        ls.index("RRULE:FREQ=WEEKLY;BYDAY=MO") + 1
+    assert "SEQUENCE:4" in ls and "LAST-MODIFIED:20261218T093015Z" in ls
+    w = W((2026, 12, 20), (2027, 1, 12), DEN)
+    mondays = [i.start.date() for i in parse(out, DEN, w)]
+    assert date(2026, 12, 28) not in mondays and date(2026, 12, 21) in mondays \
+        and date(2027, 1, 4) in mondays
+    # override removed, VTIMEZONE and other props kept
+    assert "SUMMARY:Planning (moved)" not in ls and ls.count("BEGIN:VEVENT") == 1
+    assert "ATTENDEE;CN=Bob;PARTSTAT=ACCEPTED;X-NUM-GUESTS=0:mailto:bob@example.com" in ls
+    assert "BEGIN:VTIMEZONE" in ls
+    assert not any(i.summary == "Planning (moved)" for i in parse(out, DEN, w))
+    # same occurrence given in another zone matches too
+    out2 = ical.add_exdate(RADICALE, "rad-1", datetime(2026, 12, 28, 16, tzinfo=UTC), LATER)
+    assert "EXDATE;TZID=America/Denver:20261228T090000" in lines_of(out2)
+
+
+def test_exdate_without_override_keeps_other_override():
+    out = ical.add_exdate(RADICALE, "rad-1", datetime(2026, 12, 21, 9, tzinfo=DEN), LATER)
+    ls = lines_of(out)
+    assert "SUMMARY:Planning (moved)" in ls and ls.count("BEGIN:VEVENT") == 2
+    got = parse(out, DEN, W((2026, 12, 20), (2027, 1, 12), DEN))
+    assert date(2026, 12, 21) not in [i.start.date() for i in got]
+    assert any(i.summary == "Planning (moved)" for i in got)
+
+
+def test_exdate_utc_form():
+    ics, out = exdate_case("DTSTART:20261221T100000Z|DTEND:20261221T110000Z",
+                           datetime(2026, 12, 22, 10, tzinfo=UTC))
+    assert "EXDATE:20261222T100000Z" in lines_of(out)
+    got = parse(out)
+    assert len(got) == 3 and datetime(2026, 12, 22, 10, tzinfo=UTC) not in [i.start for i in got]
+
+
+def test_exdate_date_form():
+    ics, out = exdate_case("DTSTART;VALUE=DATE:20261221|DTEND;VALUE=DATE:20261222",
+                           date(2026, 12, 23))
+    assert "EXDATE;VALUE=DATE:20261223" in lines_of(out)
+    got = parse(out)
+    assert [i.start for i in got] == [date(2026, 12, d) for d in (21, 22, 24)]
+    # sequence added when absent
+    assert "SEQUENCE:1" in lines_of(out)
+
+
+def test_exdate_floating_form():
+    ics, out = exdate_case("DTSTART:20261221T100000|DTEND:20261221T110000",
+                           datetime(2026, 12, 22, 10, tzinfo=DEN))
+    assert "EXDATE:20261222T100000" in lines_of(out)
+    got = parse(out, DEN)
+    assert len(got) == 3 and datetime(2026, 12, 22, 10, tzinfo=DEN) not in [i.start for i in got]
+
+
+def test_exdate_drops_date_matching_override_for_all_day():
+    ics = vcal("BEGIN:VEVENT", "UID:r", "DTSTART;VALUE=DATE:20261221", "DTEND;VALUE=DATE:20261222",
+               "SUMMARY:m", "RRULE:FREQ=DAILY;COUNT=3", "END:VEVENT",
+               "BEGIN:VEVENT", "UID:r", "RECURRENCE-ID;VALUE=DATE:20261222",
+               "DTSTART;VALUE=DATE:20261225", "DTEND;VALUE=DATE:20261226", "SUMMARY:o",
+               "END:VEVENT")
+    out = ical.add_exdate(ics, "r", date(2026, 12, 22), LATER)
+    assert [i.summary for i in parse(out)] == ["m", "m"]
+
+
+def test_exdate_errors():
+    with pytest.raises(ValueError):
+        ical.add_exdate(RADICALE, "missing", datetime(2026, 12, 28, 9, tzinfo=DEN), LATER)
+    with pytest.raises(ValueError):
+        ical.add_exdate(SOGO, "sogo-1", datetime(2026, 12, 22, 14, tzinfo=UTC), LATER)
+
+
+# ------------------------------------------------------------------ v0.2: moving a series keeps exclusions
+
+
+def test_update_series_shift_moves_exdate_and_recurrence_id():
+    # 15:00-16:00 -> 16:00-16:30: wall-clock shift +1h, new duration 30 min; the date never moves
+    before = parse(RECUR, DEN, W((2026, 11, 1), (2027, 3, 1), DEN))
+    out = ical.update_event(
+        RECUR, "weekly-1",
+        EventChanges(shift=timedelta(hours=1), duration=timedelta(minutes=30)), LATER)
+    ls = lines_of(out)
+    assert "DTSTART;TZID=America/Denver:20261201T160000" in ls
+    assert "DTEND;TZID=America/Denver:20261201T163000" in ls
+    assert "EXDATE;TZID=America/Denver:20261215T160000" in ls
+    assert "EXDATE;TZID=America/Denver:20261215T150000" not in ls
+    assert "RECURRENCE-ID;TZID=America/Denver:20261222T160000" in ls
+    assert "RRULE:FREQ=WEEKLY;BYDAY=TU;COUNT=8" in ls
+    # the override's own DTSTART is untouched
+    assert "DTSTART;TZID=America/Denver:20261223T100000" in ls
+    got = parse(out, DEN, W((2026, 11, 1), (2027, 3, 1), DEN))
+    assert len(got) == len(before)
+    days = [i.start.astimezone(DEN).date() for i in got]
+    assert date(2026, 12, 15) not in days and date(2026, 12, 8) in days
+    assert date(2026, 12, 22) not in days  # still overridden, not resurrected
+
+
+def test_update_duration_only_leaves_dtstart_and_exdate():
+    out = ical.update_event(RECUR, "weekly-1", EventChanges(duration=timedelta(hours=2)), LATER)
+    ls = lines_of(out)
+    assert "DTSTART;TZID=America/Denver:20261201T150000" in ls
+    assert "DTEND;TZID=America/Denver:20261201T170000" in ls
+    assert "EXDATE;TZID=America/Denver:20261215T150000" in ls
+
+
+SERIES = vcal(
+    "BEGIN:VTIMEZONE", "TZID:America/Denver", "X-LIC-LOCATION:America/Denver",
+    "BEGIN:STANDARD", "TZOFFSETFROM:-0600", "TZOFFSETTO:-0700", "TZNAME:MST",
+    "DTSTART:19701101T020000", "RRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU", "END:STANDARD",
+    "END:VTIMEZONE",
+    "BEGIN:VEVENT", "UID:s1", "DTSTAMP:20250101T000000Z",
+    "DTSTART;TZID=America/Denver:20250106T090000", "DTEND;TZID=America/Denver:20250106T093000",
+    "RRULE:FREQ=WEEKLY;BYDAY=MO{extra}", "EXDATE;TZID=America/Denver:20250303T090000",
+    "SUMMARY:Standup", "END:VEVENT",
+    "BEGIN:VEVENT", "UID:s1", "RECURRENCE-ID;TZID=America/Denver:20250310T090000",
+    "DTSTART;TZID=America/Denver:20250310T110000", "DTEND;TZID=America/Denver:20250310T113000",
+    "SUMMARY:Standup moved", "END:VEVENT")
+
+
+@pytest.mark.parametrize("extra", ["", ";COUNT=120", ";UNTIL=20271231T165959Z"])
+def test_series_time_change_keeps_history_and_count(extra):
+    ics = SERIES.replace("{extra}", extra)
+    win = W((2024, 12, 1), (2028, 6, 1), DEN)
+    before = parse(ics, DEN, win)
+    # the 2026-12-21 occurrence 09:00-09:30 -> 09:30-10:15: shift +30m, duration 45m
+    out = ical.update_event(
+        ics, "s1", EventChanges(shift=timedelta(minutes=30), duration=timedelta(minutes=45)), LATER)
+    ls = lines_of(out)
+    assert "DTSTART;TZID=America/Denver:20250106T093000" in ls
+    assert "DTEND;TZID=America/Denver:20250106T101500" in ls
+    assert "EXDATE;TZID=America/Denver:20250303T093000" in ls
+    assert "RECURRENCE-ID;TZID=America/Denver:20250310T093000" in ls
+    after = parse(out, DEN, win)
+    assert len(after) == len(before)
+    assert [i.recurrence_id.date() for i in after] == [i.recurrence_id.date() for i in before]
+    assert after[0].start.date() == date(2025, 1, 6)  # history preserved
+    assert datetime(2025, 3, 3, 9, 30, tzinfo=DEN).date() not in [i.start.date() for i in after]
+    regular = [i for i in after if not i.override]
+    assert all(i.start.astimezone(DEN).strftime("%H:%M") == "09:30" and
+               i.end - i.start == timedelta(minutes=45) for i in regular)
+
+
+def test_series_refuses_absolute_dates_tz_and_all_day():
+    for ch in (EventChanges(start=datetime(2026, 12, 21, 9, 30, tzinfo=DEN)),
+               EventChanges(end=datetime(2026, 12, 21, 10, 30, tzinfo=DEN)),
+               EventChanges(tzid="America/New_York"),
+               EventChanges(all_day=True)):
+        with pytest.raises(ValueError):
+            ical.update_event(RECUR, "weekly-1", ch, LATER)
+
+
+def test_series_shift_cannot_change_day_or_all_day():
+    with pytest.raises(ValueError):
+        ical.update_event(RECUR, "weekly-1", EventChanges(shift=timedelta(hours=10)), LATER)
+    ics = vcal("BEGIN:VEVENT", "UID:ad", "DTSTART;VALUE=DATE:20261201",
+               "DTEND;VALUE=DATE:20261202", "RRULE:FREQ=DAILY;COUNT=5", "SUMMARY:x", "END:VEVENT")
+    with pytest.raises(ValueError):
+        ical.update_event(ics, "ad", EventChanges(shift=timedelta(hours=1)), LATER)
+    with pytest.raises(ValueError):
+        ical.update_event(ics, "ad", EventChanges(start=date(2026, 12, 10)), LATER)
+
+
+MSK = vcal("BEGIN:VTIMEZONE", "TZID:Mountain Standard Time", "BEGIN:STANDARD",
+           "TZOFFSETFROM:-0600", "TZOFFSETTO:-0700", "DTSTART:19701101T020000", "END:STANDARD",
+           "END:VTIMEZONE",
+           "BEGIN:VEVENT", "UID:w", "DTSTART;TZID=Mountain Standard Time:20261221T090000",
+           "DTEND;TZID=Mountain Standard Time:20261221T100000", "RRULE:FREQ=DAILY;COUNT=3",
+           "SUMMARY:w", "END:VEVENT")
+
+
+def test_master_tz_status():
+    assert ical.master_tz_status(MSK, "w") == ("Mountain Standard Time", False)
+    assert ical.master_tz_status(RECUR, "weekly-1") == ("America/Denver", True)
+    assert ical.master_tz_status(SOGO, "sogo-1")[1] is True
+    # an embedded VTIMEZONE with X-LIC-LOCATION makes a custom name resolvable
+    ok = MSK.replace("TZID:Mountain Standard Time\r\n", "TZID:Mountain Standard Time\r\n"
+                     "X-LIC-LOCATION:America/Denver\r\n", 1)
+    assert ical.master_tz_status(ok, "w") == ("Mountain Standard Time", True)
+    with pytest.raises(ValueError):
+        ical.master_tz_status(MSK, "missing")
+
+
+def test_unresolvable_tz_edits_raise_not_utc():
+    with pytest.raises(ValueError):
+        ical.update_event(MSK, "w", EventChanges(shift=timedelta(hours=1)), LATER)
+    with pytest.raises(ValueError):
+        ical.update_event(MSK, "w", EventChanges(duration=timedelta(hours=2)), LATER)
+    with pytest.raises(ValueError):
+        ical.add_exdate(MSK, "w", datetime(2026, 12, 22, 9, tzinfo=DEN), LATER)
+
+
+def test_has_attendees():
+    assert ical.has_attendees(RADICALE, "rad-1") is True
+    assert ical.has_attendees(RECUR, "weekly-1") is False
+    with pytest.raises(ValueError):
+        ical.has_attendees(RECUR, "nope")
+
+
+def test_recurrence_id_and_override_flag_on_instances():
+    got = parse(RECUR, DEN)
+    ov = [i for i in got if i.override]
+    assert len(ov) == 1 and ov[0].recurrence_id == datetime(2026, 12, 22, 15, tzinfo=DEN)
+    assert ov[0].start == datetime(2026, 12, 23, 10, tzinfo=DEN)
+    reg = [i for i in got if not i.override]
+    assert all(i.recurrence_id == i.start for i in reg)
+
+
+def test_delete_occurrence_of_override_uses_recurrence_id():
+    out = ical.add_exdate(RECUR, "weekly-1", datetime(2026, 12, 22, 15, tzinfo=DEN), LATER)
+    ls = lines_of(out)
+    assert "EXDATE;TZID=America/Denver:20261222T150000" in ls and ls.count("BEGIN:VEVENT") == 1
+    got = parse(out, DEN)
+    assert "Standup (moved)" not in [i.summary for i in got]
+    assert datetime(2026, 12, 22, 15, tzinfo=DEN) not in [i.start for i in got]
+
+
+def test_update_all_day_series_dates_refused():
+    ics = vcal("BEGIN:VEVENT", "UID:ad", "DTSTART;VALUE=DATE:20261201",
+               "DTEND;VALUE=DATE:20261202", "RRULE:FREQ=DAILY;COUNT=5",
+               "EXDATE;VALUE=DATE:20261203", "SUMMARY:x", "END:VEVENT")
+    with pytest.raises(ValueError):
+        ical.update_event(ics, "ad", EventChanges(start=date(2026, 12, 10)), LATER)
+
+
+# ------------------------------------------------------------------ v0.2 follow-ups: shift safety
+
+def _series(*lines):
+    return "\r\n".join(["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//t//EN", "BEGIN:VEVENT",
+                        "UID:z", "SUMMARY:z", *lines, "END:VEVENT", "END:VCALENDAR", ""])
+
+
+H1 = EventChanges(shift=timedelta(hours=1))
+
+
+def test_shift_refuses_floating_series_with_zoned_exdate():
+    ics = _series("DTSTART:20250105T090000", "DTEND:20250105T093000", "RRULE:FREQ=DAILY",
+                  "EXDATE:20261223T160000Z")
+    with pytest.raises(ValueError, match="floating-time series with zoned exclusions"):
+        ical.update_event(ics, "z", H1, LATER)
+    ics = _series("DTSTART:20250105T090000", "DTEND:20250105T093000", "RRULE:FREQ=DAILY",
+                  "EXDATE;TZID=America/Denver:20261223T090000")
+    with pytest.raises(ValueError, match="zoned exclusions"):
+        ical.update_event(ics, "z", H1, LATER)
+
+
+def test_shift_floating_series_with_floating_exdate_ok():
+    ics = _series("DTSTART:20250105T090000", "DTEND:20250105T093000", "RRULE:FREQ=DAILY",
+                  "EXDATE:20261223T090000")
+    out = ical.update_event(ics, "z", H1, LATER)
+    ls = lines_of(out)
+    assert "DTSTART:20250105T100000" in ls and "EXDATE:20261223T100000" in ls
+    days = [i.start.date() for i in parse(out, DEN, W((2026, 12, 20), (2026, 12, 27), DEN))]
+    assert date(2026, 12, 23) not in days and date(2026, 12, 22) in days
+
+
+def test_shift_refuses_thisandfuture_override():
+    ics = _series("DTSTART;TZID=America/Denver:20250105T090000",
+                  "DTEND;TZID=America/Denver:20250105T093000", "RRULE:FREQ=DAILY").replace(
+        "END:VCALENDAR", "BEGIN:VEVENT\r\nUID:z\r\nSUMMARY:z2\r\n"
+        "RECURRENCE-ID;TZID=America/Denver;RANGE=THISANDFUTURE:20261223T090000\r\n"
+        "DTSTART;TZID=America/Denver:20261223T100000\r\n"
+        "DTEND;TZID=America/Denver:20261223T103000\r\nEND:VEVENT\r\nEND:VCALENDAR")
+    with pytest.raises(ValueError, match="THISANDFUTURE"):
+        ical.update_event(ics, "z", H1, LATER)
+
+
+def test_shift_checks_far_exdate_window():
+    ics = _series("DTSTART;TZID=America/Denver:20150105T090000",
+                  "DTEND;TZID=America/Denver:20150105T093000", "RRULE:FREQ=DAILY",
+                  "EXDATE;TZID=America/Denver:20261223T090000")
+    out = ical.update_event(ics, "z", H1, LATER)
+    assert "EXDATE;TZID=America/Denver:20261223T100000" in lines_of(out)
+    days = [i.start.date() for i in parse(out, DEN, W((2026, 12, 20), (2026, 12, 27), DEN))]
+    assert date(2026, 12, 23) not in days and date(2026, 12, 24) in days
+
+
+def _until_series(until, extra=""):
+    return _series("DTSTART;TZID=America/Denver:20261201T090000",
+                   "DTEND;TZID=America/Denver:20261201T093000",
+                   f"RRULE:FREQ=DAILY;UNTIL={until}")
+
+
+def _until_of(out):
+    return next(l for l in lines_of(out) if l.startswith("RRULE")).split("UNTIL=")[1]
+
+
+def _last_day(out):
+    got = parse(out, DEN, W((2026, 11, 25), (2027, 1, 30), DEN))
+    return max(i.start.astimezone(DEN) for i in got)
+
+
+M30 = EventChanges(shift=timedelta(minutes=30))
+MM30 = EventChanges(shift=timedelta(minutes=-30))
+
+
+def test_until_end_of_day_unchanged():
+    out = ical.update_event(_until_series("20261210T065959Z"), "z", M30, LATER)  # 23:59:59 MST Dec 9
+    assert _until_of(out) == "20261210T065959Z"
+    assert _last_day(out).date() == date(2026, 12, 9)
+
+
+def test_until_equal_last_start_moves_with_positive_shift():
+    out = ical.update_event(_until_series("20261210T160000Z"), "z", M30, LATER)
+    assert _until_of(out) == "20261210T163000Z"
+    last = _last_day(out)
+    assert (last.date(), last.hour, last.minute) == (date(2026, 12, 10), 9, 30)
+
+
+def test_until_equal_last_start_unchanged_with_negative_shift():
+    out = ical.update_event(_until_series("20261210T160000Z"), "z", MM30, LATER)
+    assert _until_of(out) == "20261210T160000Z"
+    last = _last_day(out)
+    assert (last.date(), last.hour, last.minute) == (date(2026, 12, 10), 8, 30)
+
+
+def test_until_before_slot_unchanged_no_extra_occurrence():
+    out = ical.update_event(_until_series("20261210T150000Z"), "z", H1, LATER)  # 08:00 local
+    assert _until_of(out) == "20261210T150000Z"
+    assert _last_day(out).date() == date(2026, 12, 9)

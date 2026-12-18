@@ -1,22 +1,24 @@
 """Calendar Agent maubot plugin: Matrix event handling, auth, confirmation flow, commands."""
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import Optional, Type
 
 from maubot import MessageEvent, Plugin
 from maubot.handlers import command, event
 from mautrix.api import Method, Path
 from mautrix.errors import MatrixRequestError, MNotFound
-from mautrix.types import (EncryptedEvent, Event, EventID, EventType, Format, MessageType,
+from mautrix.types import (PaginationDirection, EncryptedEvent, Event, EventID, EventType, Format, MessageType,
                            ReactionEvent, RedactionEvent, RelationType, RoomID,
                            TextMessageEventContent, UserID)
 from mautrix.util import markdown
 from mautrix.util.config import BaseProxyConfig, ConfigUpdateHelper
 
+from . import agenda as agenda_mod
 from . import agent as agent_mod
 from .caldav import CalDAVClient, CalDAVError
 from .cards import mention_regex, normalize_reaction, parse_yes_no, render_card, render_card_final
@@ -29,18 +31,20 @@ PROPOSAL_MARK = "org.jobmachine.calendaragent.proposal"
 
 CONFIG_KEYS = ["name", "allowed_users", "min_power_level", "reply_in_thread", "max_words",
                "max_context_messages", "max_tool_rounds", "proposal_ttl_minutes",
-               "default_backend", "backends", "caldav", "timezone", "system_prompt_extra"]
+               "default_backend", "backends", "caldav", "timezone", "system_prompt_extra",
+               "daily_agenda"]
 
 NOT_READY = "I'm not configured yet or still starting up. Please try again in a moment."
 MAX_REFUSED = 1000
 REFUSAL = "Sorry, you're not allowed to use this bot."
 EXPIRED = "⌛ Expired. Ask me again if you still want it."
+STALE = "⚠️ This event changed since I proposed this; ask me again."
 
 
 class Config(BaseProxyConfig):
     def do_update(self, helper: ConfigUpdateHelper) -> None:
         for key in CONFIG_KEYS:
-            helper.copy(key)  # `backends` and `caldav` are dicts: copied whole
+            helper.copy(key)  # `backends`, `caldav` and `daily_agenda` are dicts: copied whole
 
 
 @dataclass
@@ -68,10 +72,28 @@ class CalendarBot(Plugin):
         self.backend_error = ""
         self.service = None
         self._name_re = None
+        self.agenda_last_posted: dict[str, date] = {}
+        self._agenda_warned: set[str] = set()
+        self._nudged: set[tuple[RoomID, EventID]] = set()
+        self._agenda_task: Optional[asyncio.Task] = None
         await super().start()
         self.config.load_and_update()
         await self._setup()
+        self._agenda_task = asyncio.create_task(self._agenda_loop())
         self.log.info("Calendar Agent started as %r", self.name)
+
+    async def stop(self) -> None:
+        task = getattr(self, "_agenda_task", None)
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                self.log.exception("agenda task ended with an error")
+            self._agenda_task = None
+        await super().stop()
 
     async def on_external_config_update(self) -> None:
         self.config.load_and_update()
@@ -412,8 +434,10 @@ class CalendarBot(Plugin):
                     await self.client.react(evt.room_id, card_id, key)
                 except Exception as e:
                     self.log.warning("could not seed reaction %s: %s", key, e)
-            return ("Proposal card posted in chat; waiting for the user to react 👍 (add) or ❌ "
-                    "(cancel). Do not repeat the event details at length.")
+            return ("Proposal card posted in chat; the user confirms by reacting to the card. "
+                    "Reply with ONE short sentence pointing to the card above. Never reproduce "
+                    "the card's format, never use the 📅/✏️/🗑 card headers, never ask the user "
+                    "to react to your own message.")
 
         runner = agent_mod.Agent(self.backend, self.service, self.http,
                                  max_rounds=int(self.config["max_tool_rounds"]), log=self.log)
@@ -451,17 +475,36 @@ class CalendarBot(Plugin):
         if decision == "cancel":
             await self._finish_card(p, "❌ Cancelled")
             return
-        p.proposal.event.created_by = str(sender)
+        prop = p.proposal
         try:
-            await self.service.create(p.proposal.event, p.proposal.calendar,
-                                      uid=p.proposal.uid or None)
+            await self.service.apply(prop, confirmed_by=str(sender))
+        except CalDAVError as e:
+            if e.status == 412:
+                self.log.info("proposal %s dropped: %s", card_id, e)
+                await self._finish_card(p, STALE)
+                return
+            await self._apply_failed(card_id, p, e)
+            return
         except Exception as e:
-            self.pending[card_id] = p
-            self.log.warning("creating event failed: %s", e)
-            await self._finish_card(p, f"⚠️ Failed: {e} — remove and re-add 👍, react ✅, or reply 'yes' to retry")
+            await self._apply_failed(card_id, p, e)
             return
         who = await self._display(sender)
-        await self._finish_card(p, f"✅ Added to {p.proposal.calendar.name} by {who}")
+        await self._finish_card(p, f"{self._done_status(prop)} by {who}")
+
+    async def _apply_failed(self, card_id: EventID, p: Pending, e: Exception) -> None:
+        self.pending[card_id] = p
+        self.log.warning("applying proposal failed: %s", e)
+        await self._finish_card(p, f"⚠️ Failed: {e} — remove and re-add 👍, react ✅, or reply 'yes' to retry")
+
+    @staticmethod
+    def _done_status(prop: Proposal) -> str:
+        if prop.action == "update":
+            return "✅ Updated"
+        if prop.action == "delete":
+            recurring = bool(prop.target and prop.target.recurring)
+            return "🗑 Deleted this occurrence" if recurring and prop.scope == "occurrence" \
+                else "🗑 Deleted"
+        return f"✅ Added to {prop.calendar.name}"
 
     @event.on(EventType.REACTION)
     async def on_reaction(self, evt: ReactionEvent) -> None:
@@ -470,7 +513,10 @@ class CalendarBot(Plugin):
         rel = evt.content.relates_to
         card_id = getattr(rel, "event_id", None)
         decision = normalize_reaction(getattr(rel, "key", None))
-        if decision is None or card_id not in self.pending:
+        if decision is None:
+            return
+        if card_id not in self.pending:
+            await self._nudge_wrong_target(evt, card_id)
             return
         p = self.pending[card_id]
         if p.room_id != evt.room_id:
@@ -483,6 +529,37 @@ class CalendarBot(Plugin):
             return
         await self._decide(card_id, decision, evt.sender)
 
+    async def _nudge_wrong_target(self, evt: ReactionEvent, msg_id: EventID) -> None:
+        """A confirm/cancel reaction landed on a bot message that is not a proposal card. If its
+        thread has exactly one pending proposal, tell the user where to react. Never confirms."""
+        try:
+            if not await self.is_authorized(evt.room_id, evt.sender):
+                return
+            key = (evt.room_id, msg_id)
+            if key in self._nudged:
+                return
+            target = await self.client.get_event(evt.room_id, msg_id)
+            if target is None or target.sender != self.client.mxid:
+                return
+            thread = getattr(target.content, "get_thread_parent", lambda: None)()
+            if thread is None:
+                return
+            open_ = [p for p in self.pending.values()
+                     if p.room_id == evt.room_id and p.thread_root == thread
+                     and not self._is_expired(p)]
+            if len(open_) != 1:
+                return
+            if len(self._nudged) > MAX_REFUSED:
+                self._nudged.clear()
+            self._nudged.add(key)
+            content = TextMessageEventContent(msgtype=MessageType.NOTICE,
+                                              body="Please react on the proposal card above.")
+            content["m.mentions"] = {}
+            content.set_thread_parent(thread)
+            await self.client.send_message(evt.room_id, content)
+        except Exception as e:
+            self.log.debug("reaction nudge failed: %s", e)
+
     @event.on(EventType.ROOM_REDACTION)
     async def on_redaction(self, evt: RedactionEvent) -> None:
         redacted = getattr(evt, "redacts", None)
@@ -494,6 +571,104 @@ class CalendarBot(Plugin):
         if p is not None and p.room_id == evt.room_id:
             self.pending.pop(redacted, None)
             self.log.debug("proposal card %s redacted; dropped proposal", redacted)
+
+    # ------------------------------------------------------------------ daily agenda
+
+    def _warn_once(self, key: str, msg: str) -> None:
+        if key not in self._agenda_warned:
+            self._agenda_warned.add(key)
+            self.log.warning("daily agenda: %s", msg)
+
+    async def _post_agenda(self, room_id: RoomID, day: date, events: list, include_empty: bool) -> bool:
+        rendered = agenda_mod.render_agenda(day, events, self.service.tz, include_empty)
+        if rendered is None:
+            return False
+        plain, html = rendered
+        await self.client.send_message(room_id, self._notice(plain, html))
+        return True
+
+    @staticmethod
+    def _truthy(v) -> bool:
+        """Only the bool True, or the strings true/yes (any case), count as enabled."""
+        if isinstance(v, bool):
+            return v
+        return isinstance(v, str) and v.strip().lower() in ("true", "yes")
+
+    async def _agenda_tick(self) -> None:
+        cfg = self.config["daily_agenda"] or {}
+        if not self._truthy(cfg.get("enabled")):
+            return
+        service = self.service
+        if service is None:
+            self._warn_once("service", "calendar service not available; skipping")
+            return
+        self._agenda_warned.discard("service")
+        try:
+            at = agenda_mod.parse_time(str(cfg.get("time") or "07:30"))
+        except ValueError:
+            self._warn_once("time", f"invalid time {cfg.get('time')!r}; expected HH:MM")
+            return
+        self._agenda_warned.discard("time")
+        raw_rooms = cfg.get("rooms") or []
+        if not isinstance(raw_rooms, list):
+            self._warn_once("rooms", f"rooms must be a list of room IDs, got {raw_rooms!r}; "
+                                     "skipping")
+            return
+        self._agenda_warned.discard("rooms")
+        rooms = [str(r) for r in raw_rooms]
+        try:
+            await service.ensure_ready()
+        except Exception as e:
+            self.log.warning("daily agenda: calendar not ready, skipping this tick: %s", e)
+            return
+        now = datetime.now(service.tz)
+        due = [r for r in rooms if agenda_mod.is_due(now, at, self.agenda_last_posted.get(r))]
+        today = now.date()
+        # After a restart inside the grace window, last_posted is empty: check the room history
+        # so a plugin reload doesn't post the same agenda twice.
+        for r in list(due):
+            if r not in self.agenda_last_posted and await self._agenda_already_posted(r, today):
+                self.agenda_last_posted[r] = today
+                due.remove(r)
+        if not due:
+            return
+        events = await service.find_events(*agenda_mod.day_window(today, service.tz))
+        include_empty = cfg.get("include_empty", True)
+        for room in due:
+            try:
+                await self._post_agenda(RoomID(room), today, events,
+                                       self._truthy(include_empty) if isinstance(include_empty, str)
+                                       else bool(include_empty))
+                self.agenda_last_posted[room] = today  # also when skipped for being empty
+            except Exception:
+                self.log.exception("daily agenda: posting to %s failed", room)
+
+    async def _agenda_already_posted(self, room: str, day: date) -> bool:
+        header = f"📅 Agenda for {day.strftime('%a %Y-%m-%d')}"
+        try:
+            resp = await self.client.get_messages(RoomID(room), PaginationDirection.BACKWARD,
+                                                  limit=50)
+        except Exception as e:
+            self.log.debug("daily agenda: history check failed in %s: %s", room, e)
+            return False
+        for evt in resp.events:
+            if evt.sender != self.client.mxid:
+                continue
+            evt = await self._decrypt(evt)
+            body = getattr(getattr(evt, "content", None), "body", None) or ""
+            if body.startswith(header):
+                return True
+        return False
+
+    async def _agenda_loop(self) -> None:
+        while True:
+            try:
+                await self._agenda_tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self.log.exception("daily agenda tick failed")
+            await asyncio.sleep(60)
 
     # ------------------------------------------------------------------ commands
 
@@ -516,10 +691,12 @@ class CalendarBot(Plugin):
         await self._cmd(evt, 
             "**Calendar Agent**\n\n"
             f"Talk to me in natural language (mention \"{self.name}\", DM me, or reply in my threads) "
-            "and I'll look things up or propose events for you to confirm with 👍.\n\n"
+            "and I'll look things up, or propose adding, changing or deleting events (including "
+            "repeating ones, with reminders) for you to confirm with 👍.\n\n"
             "- `!cal calendars`: list calendars and the resolved timezone\n"
             "- `!cal refresh`: re-run calendar discovery\n"
             "- `!cal pending`: open proposals in this room\n"
+            "- `!cal agenda [today|tomorrow]`: post the agenda here (no LLM involved)\n"
             "- `!cal help`: this message")
 
     @cal.subcommand("help", help="Show help")
@@ -568,3 +745,23 @@ class CalendarBot(Plugin):
         lines = [f"- {p.proposal.event.title} ({p.proposal.calendar.name}), "
                  f"{int((now - p.created_at) // 60)} min old" for p in mine]
         await self._cmd(evt, "\n".join(lines))
+
+    @cal.subcommand("agenda", help="Post the agenda for today or tomorrow")
+    @command.argument("which", required=False)
+    async def cal_agenda(self, evt: MessageEvent, which: str = "") -> None:
+        if not await self._cmd_auth(evt):
+            return
+        which = (which or "today").strip().lower()
+        if which not in ("today", "tomorrow"):
+            await self._cmd(evt, "Usage: `!cal agenda [today|tomorrow]`")
+            return
+        try:
+            await self.service.ensure_ready()
+            day = datetime.now(self.service.tz).date()
+            if which == "tomorrow":
+                day += timedelta(days=1)
+            events = await self.service.find_events(*agenda_mod.day_window(day, self.service.tz))
+            if not await self._post_agenda(evt.room_id, day, events, True):
+                await self._cmd(evt, "Nothing scheduled.")
+        except CalDAVError as e:
+            await self._cmd(evt, f"Calendar error: {e}")

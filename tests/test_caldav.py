@@ -189,8 +189,8 @@ def test_propfind_body():
 # ---- discovery / requests against a fake session ----
 
 class FakeResp:
-    def __init__(self, status, text):
-        self.status, self._text = status, text
+    def __init__(self, status, text, headers=None):
+        self.status, self._text, self.headers = status, text, headers or {}
 
     async def text(self):
         return self._text
@@ -345,3 +345,93 @@ async def test_discover_refuses_cross_origin_href():
     with pytest.raises(CalDAVError):
         await CalDAVClient(http, principal, "u", "p").discover()
     assert [m for m, _, _ in http.calls] == ["PROPFIND"]  # never contacted evil host
+
+
+# ---- v0.2: get / put_existing / delete ----
+
+H = "http://h/c/e.ics"
+
+
+def _c(routes):
+    http = FakeHTTP(routes)
+    return http, CalDAVClient(http, "http://h/", "u", "p")
+
+
+async def test_get_returns_text_and_etag_verbatim():
+    http, c = _c({("GET", H): (200, "ICS", {"ETag": '"abc"'})})
+    assert await c.get(H) == ("ICS", '"abc"')
+    http, c = _c({("GET", H): (200, "ICS", {"ETag": 'W/"w1"'})})
+    assert await c.get(H) == ("ICS", 'W/"w1"')
+    http, c = _c({("GET", H): (200, "ICS")})
+    assert await c.get(H) == ("ICS", None)
+
+
+async def test_get_relative_href_and_404():
+    http, c = _c({("GET", H): (404, "")})
+    with pytest.raises(CalDAVError) as ei:
+        await c.get("/c/e.ics")
+    assert ei.value.status == 404
+
+
+async def test_put_existing_if_match_and_new_etag():
+    http, c = _c({("PUT", H): (204, "", {"ETag": '"new"'})})
+    assert await c.put_existing(H, "ICS", '"old"') == '"new"'
+    h = http.calls[0][2]["headers"]
+    assert h["If-Match"] == '"old"'
+    assert h["Content-Type"] == "text/calendar; charset=utf-8"
+    assert "If-None-Match" not in h
+    assert http.calls[0][2]["data"] == b"ICS"
+
+
+async def test_put_existing_no_etag_omits_if_match_and_no_new_etag():
+    http, c = _c({("PUT", H): (204, "")})
+    assert await c.put_existing(H, "ICS", None) is None
+    assert "If-Match" not in http.calls[0][2]["headers"]
+
+
+async def test_put_existing_weak_etag_omits_if_match():
+    http, c = _c({("PUT", H): (204, "")})
+    await c.put_existing(H, "ICS", 'W/"w1"')
+    assert "If-Match" not in http.calls[0][2]["headers"]
+
+
+async def test_put_existing_412():
+    http, c = _c({("PUT", H): (412, "")})
+    with pytest.raises(CalDAVError) as ei:
+        await c.put_existing(H, "ICS", '"old"')
+    assert ei.value.status == 412
+    assert "changed" in str(ei.value)
+
+
+async def test_delete_if_match_and_absent():
+    http, c = _c({("DELETE", H): (204, "")})
+    await c.delete(H, '"e1"')
+    assert http.calls[0][2]["headers"]["If-Match"] == '"e1"'
+    await c.delete(H, None)
+    assert "If-Match" not in http.calls[1][2]["headers"]
+
+
+async def test_delete_404_ok_and_412_raises():
+    http, c = _c({("DELETE", H): (404, "")})
+    assert await c.delete(H, '"e1"') is None
+    http, c = _c({("DELETE", H): (412, "")})
+    with pytest.raises(CalDAVError) as ei:
+        await c.delete(H, '"e1"')
+    assert ei.value.status == 412
+
+
+async def test_other_status_still_errors():
+    http, c = _c({("DELETE", H): (403, "")})
+    with pytest.raises(CalDAVError) as ei:
+        await c.delete(H, None)
+    assert ei.value.status == 403
+
+
+async def test_v02_methods_refuse_other_origin():
+    evil = "http://evil.example/c/e.ics"
+    http, c = _c({})
+    for call in (c.get(evil), c.put_existing(evil, "x", None), c.delete(evil, None)):
+        with pytest.raises(CalDAVError) as ei:
+            await call
+        assert ei.value.status is None
+    assert http.calls == []

@@ -2,9 +2,10 @@ from datetime import date, datetime, timedelta
 
 import pytest
 
-from calendarbot.caldav import CalDAVError
-from calendarbot.models import Calendar, NewEvent
-from calendarbot.service import CalDAVCalendarService
+from calendarbot.caldav import CalDAVError, StaleEventError
+from calendarbot import ical
+from calendarbot.models import Calendar, EventChanges, EventRef, NewEvent, Proposal
+from calendarbot.service import REGISTRY_SIZE, CalDAVCalendarService, event_id
 from calendarbot.tz import get_tz
 
 DEN = get_tz("America/Denver")
@@ -178,3 +179,243 @@ async def test_create_412_retries_once_with_new_uid():
     with pytest.raises(CalDAVError):
         await s.create(new_event(), PERS)
     assert len(c.puts) == 1
+
+
+# ------------------------------------------------------------------ v0.2: registry + apply
+
+RECUR_ICS = vevent("rec-1", "Standup", "DTSTART;TZID=America/Denver:20261222T090000",
+                   "DTEND;TZID=America/Denver:20261222T091500", "RRULE:FREQ=DAILY;COUNT=5\r\n")
+
+
+class EditClient(FakeClient):
+    def __init__(self, cals, data=None, resources=None):
+        super().__init__(cals, data)
+        self.resources = resources or {}  # href -> (ics, etag)
+        self.puts_existing, self.deletes, self.gets = [], [], []
+
+    async def get(self, href):
+        self.gets.append(href)
+        return self.resources[href]
+
+    async def put_existing(self, href, ics, etag):
+        self.puts_existing.append((href, ics, etag))
+        return '"new"'
+
+    async def delete(self, href, etag):
+        self.deletes.append((href, etag))
+
+
+HREF = f"{PERS.url}rec-1.ics"
+
+
+async def ready(client):
+    s = svc(client, tz="America/Denver")
+    await s.refresh()
+    return s
+
+
+async def test_registry_resolve_and_ids():
+    c = EditClient([PERS], data={PERS.url: [(HREF, RECUR_ICS)]})
+    s = await ready(c)
+    evs = await s.find_events(datetime(2026, 12, 22, tzinfo=DEN), datetime(2026, 12, 25, tzinfo=DEN))
+    assert len(evs) == 3
+    ids = [event_id(e) for e in evs]
+    assert len(set(ids)) == 3 and all(len(i) == 10 for i in ids)
+    assert ids == [s.event_id(e) for e in evs]
+    ref, inst = s.resolve(ids[1])
+    assert inst is evs[1] and ref.href == HREF and ref.uid == "rec-1"
+    assert ref.occurrence == evs[1].start and ref.recurring and ref.calendar == "Personal Stuff"
+    assert s.resolve("0000000000") is None
+    assert event_id(evs[0]) == event_id(evs[0])  # deterministic
+
+
+async def test_registry_is_lru_capped():
+    s = await ready(EditClient([PERS]))
+    from calendarbot.models import EventInstance
+    insts = [EventInstance("u", "x", datetime(2026, 1, 1, tzinfo=DEN) + timedelta(minutes=i),
+                           datetime(2026, 1, 1, 1, tzinfo=DEN), href=f"h{i}")
+             for i in range(REGISTRY_SIZE + 5)]
+    for i in insts:
+        s._register(i)
+    assert len(s._registry) == REGISTRY_SIZE
+    assert s.resolve(event_id(insts[0])) is None and s.resolve(event_id(insts[-1])) is not None
+
+
+async def test_load_target_snapshot():
+    c = EditClient([PERS], data={PERS.url: [(HREF, RECUR_ICS)]}, resources={HREF: (RECUR_ICS, '"v1"')})
+    s = await ready(c)
+    evs = await s.find_events(datetime(2026, 12, 22, tzinfo=DEN), datetime(2026, 12, 25, tzinfo=DEN))
+    ref, inst = s.resolve(event_id(evs[1]))
+    snap, ics, etag = await s.load_target(ref, inst)
+    assert snap == inst and ics == RECUR_ICS and etag == '"v1"'
+    snap, _, _ = await s.load_target(ref)  # no instance: parsed around the occurrence
+    assert snap.start == evs[1].start and snap.summary == "Standup"
+    with pytest.raises(CalDAVError) as ei:
+        await s.load_target(EventRef("Personal Stuff", HREF, "other", evs[1].start, True))
+    assert ei.value.status == 404
+
+
+def edit_proposal(action, **kw):
+    ref = EventRef("Personal Stuff", HREF, "rec-1", datetime(2026, 12, 23, 9, tzinfo=DEN), True)
+    return Proposal(event=new_event(), calendar=PERS, action=action, target=ref, uid="rec-1",
+                    etag='"v1"', **kw)
+
+
+async def test_apply_create_sets_created_by_and_passes_rrule():
+    c = EditClient([PERS])
+    s = await ready(c)
+    ev = new_event()
+    ev.created_by = ""
+    ev.rrule, ev.reminders = "FREQ=WEEKLY;COUNT=3", [15]
+    href = await s.apply(Proposal(event=ev, calendar=PERS, uid="fixed@calendaragent"), "@who:x")
+    ics = c.puts[0][2]
+    assert href.endswith("fixed@calendaragent.ics")
+    assert "X-MAUBOT-CREATED-BY:@who:x" in ics and "RRULE:FREQ=WEEKLY;COUNT=3" in ics
+    assert "TRIGGER:-PT15M" in ics and "UID:fixed@calendaragent" in ics
+
+
+async def test_apply_update_etag_match():
+    c = EditClient([PERS], resources={HREF: (RECUR_ICS, '"v1"')})
+    s = await ready(c)
+    p = edit_proposal("update", changes=EventChanges(title="Daily sync"))
+    assert await s.apply(p, "@who:x") == HREF
+    href, ics, etag = c.puts_existing[0]
+    assert href == HREF and etag == '"v1"'
+    assert "SUMMARY:Daily sync" in ics and "SEQUENCE:1" in ics
+    assert "X-MAUBOT-CREATED-BY" not in ics
+
+
+async def test_apply_update_etag_mismatch_is_412():
+    c = EditClient([PERS], resources={HREF: (RECUR_ICS, '"v2"')})
+    s = await ready(c)
+    with pytest.raises(CalDAVError) as ei:
+        await s.apply(edit_proposal("update", changes=EventChanges(title="x")), "@w:x")
+    assert ei.value.status == 412 and not c.puts_existing
+
+
+async def test_apply_server_412_propagates():
+    class Strict(EditClient):
+        async def put_existing(self, href, ics, etag):
+            raise CalDAVError("precondition", 412)
+    c = Strict([PERS], resources={HREF: (RECUR_ICS, '"v1"')})
+    s = await ready(c)
+    with pytest.raises(CalDAVError) as ei:
+        await s.apply(edit_proposal("update", changes=EventChanges(title="x")), "@w:x")
+    assert ei.value.status == 412
+
+
+async def test_apply_delete_series():
+    c = EditClient([PERS], resources={HREF: (RECUR_ICS, '"v1"')})
+    s = await ready(c)
+    await s.apply(edit_proposal("delete", scope="series"), "@w:x")
+    assert c.deletes == [(HREF, '"v1"')] and not c.puts_existing
+
+
+async def test_apply_delete_occurrence_adds_exdate():
+    c = EditClient([PERS], resources={HREF: (RECUR_ICS, '"v1"')})
+    s = await ready(c)
+    await s.apply(edit_proposal("delete", scope="occurrence"), "@w:x")
+    _, ics, etag = c.puts_existing[0]
+    assert "EXDATE;TZID=America/Denver:20261223T090000" in ics and etag == '"v1"' and not c.deletes
+    c = EditClient([PERS], resources={HREF: (RECUR_ICS, '"other"')})
+    s = await ready(c)
+    with pytest.raises(CalDAVError) as ei:
+        await s.apply(edit_proposal("delete", scope="occurrence"), "@w:x")
+    assert ei.value.status == 412
+
+
+async def test_apply_bad_edit_is_caldav_error():
+    c = EditClient([PERS], resources={HREF: (RECUR_ICS, '"v1"')})
+    s = await ready(c)
+    p = edit_proposal("update", changes=EventChanges(title="x"))
+    p.target.uid = "missing"
+    with pytest.raises(CalDAVError) as ei:
+        await s.apply(p, "@w:x")
+    assert ei.value.status is None
+
+
+# ------------------------------------------------------------------ data-safety (D3, D5, D6)
+
+OVR_ICS = ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+           "BEGIN:VEVENT\r\nUID:rec-1\r\nDTSTART;TZID=America/Denver:20261222T090000\r\n"
+           "DTEND;TZID=America/Denver:20261222T091500\r\nRRULE:FREQ=DAILY;COUNT=5\r\n"
+           "SUMMARY:Standup\r\nEND:VEVENT\r\n"
+           "BEGIN:VEVENT\r\nUID:rec-1\r\nRECURRENCE-ID;TZID=America/Denver:20261223T090000\r\n"
+           "DTSTART;TZID=America/Denver:20261228T140000\r\nDTEND;TZID=America/Denver:20261228T141500\r\n"
+           "SUMMARY:Standup moved\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+WIN = (datetime(2026, 12, 20, tzinfo=DEN), datetime(2027, 1, 5, tzinfo=DEN))
+
+
+async def test_override_registered_by_recurrence_id():
+    c = EditClient([PERS], data={PERS.url: [(HREF, OVR_ICS)]}, resources={HREF: (OVR_ICS, '"v1"')})
+    s = await ready(c)
+    evs = await s.find_events(*WIN)
+    ov = next(e for e in evs if e.override)
+    ref, inst = s.resolve(event_id(ov))
+    assert ref.occurrence == datetime(2026, 12, 23, 9, tzinfo=DEN) and inst is ov
+    # the override's id is stable and different from every regular occurrence's
+    assert len({event_id(e) for e in evs}) == len(evs)
+    snap, _, _ = await s.load_target(ref, inst)
+    assert snap.override and snap.summary == "Standup moved"
+    # deleting that occurrence removes the override and excludes the ORIGINAL slot
+    p = Proposal(event=new_event(), calendar=PERS, action="delete", target=ref, uid="rec-1",
+                 etag='"v1"', scope="occurrence")
+    await s.apply(p, "@w:x")
+    out = c.puts_existing[0][1]
+    assert "EXDATE;TZID=America/Denver:20261223T090000" in out and "Standup moved" not in out
+
+
+async def test_load_target_parses_fresh_and_detects_change():
+    c = EditClient([PERS], data={PERS.url: [(HREF, RECUR_ICS)]}, resources={HREF: (RECUR_ICS, '"v1"')})
+    s = await ready(c)
+    evs = await s.find_events(datetime(2026, 12, 22, tzinfo=DEN), datetime(2026, 12, 25, tzinfo=DEN))
+    ref, inst = s.resolve(event_id(evs[1]))
+    # the server copy was retitled since the listing
+    changed = RECUR_ICS.replace("SUMMARY:Standup", "SUMMARY:Renamed")
+    c.resources[HREF] = (changed, '"v2"')
+    with pytest.raises(StaleEventError):
+        await s.load_target(ref, inst)
+    # moved on the server
+    moved = RECUR_ICS.replace("T090000", "T100000").replace("T091500", "T101500")
+    c.resources[HREF] = (moved, '"v3"')
+    with pytest.raises(StaleEventError):
+        await s.load_target(ref, inst)
+    # without a registry instance, the snapshot is the fresh parse
+    c.resources[HREF] = (changed, '"v2"')
+    snap, _, _ = await s.load_target(ref)
+    assert snap.summary == "Renamed"
+
+
+async def test_weak_or_missing_etag_rechecks_body_hash():
+    for etag in (None, 'W/"w1"'):
+        c = EditClient([PERS], resources={HREF: (RECUR_ICS, etag)})
+        s = await ready(c)
+        good = edit_proposal("update", changes=EventChanges(title="x"))
+        good.etag, good.ics_hash = etag, ical.ics_digest(RECUR_ICS) if etag is None else None
+        if etag is not None:
+            good.ics_hash = ical.ics_digest(RECUR_ICS)
+            c.resources[HREF] = (RECUR_ICS, 'W/"w2"')  # new weak etag, same body: strings differ
+            with pytest.raises(CalDAVError) as ei:
+                await s.apply(good, "@w:x")
+            assert ei.value.status == 412
+            continue
+        assert await s.apply(good, "@w:x") == HREF
+        # body changed since the proposal
+        c.resources[HREF] = (RECUR_ICS.replace("Standup", "Other"), None)
+        for action, scope in (("update", "series"), ("delete", "series"), ("delete", "occurrence")):
+            p = edit_proposal(action, scope=scope,
+                              **({"changes": EventChanges(title="y")} if action == "update" else {}))
+            p.etag, p.ics_hash = None, ical.ics_digest(RECUR_ICS)
+            with pytest.raises(CalDAVError) as ei:
+                await s.apply(p, "@w:x")
+            assert ei.value.status == 412
+        assert len(c.puts_existing) == 1 and not c.deletes
+
+
+async def test_weak_etag_unchanged_body_deletes():
+    c = EditClient([PERS], resources={HREF: (RECUR_ICS, None)})
+    s = await ready(c)
+    p = edit_proposal("delete", scope="series")
+    p.etag, p.ics_hash = None, ical.ics_digest(RECUR_ICS)
+    await s.apply(p, "@w:x")
+    assert c.deletes == [(HREF, None)]

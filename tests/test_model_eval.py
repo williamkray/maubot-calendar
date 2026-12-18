@@ -9,7 +9,8 @@ import pytest
 
 from calendarbot.agent import TOOLS, Agent, build_system_prompt
 from calendarbot.llm import make_backend
-from calendarbot.models import Calendar
+from calendarbot.models import Calendar, EventInstance, EventRef
+from calendarbot.service import event_id
 from calendarbot.tz import get_tz
 
 pytestmark = [pytest.mark.live,
@@ -22,6 +23,16 @@ CAL = Calendar("https://x/p/", "Personal")
 WORK = Calendar("https://x/w/", "Work")
 
 
+def _ics(inst):
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "BEGIN:VEVENT", f"UID:{inst.uid}",
+             f"DTSTART;TZID=America/Denver:{inst.start.strftime('%Y%m%dT%H%M%S')}",
+             f"DTEND;TZID=America/Denver:{inst.end.strftime('%Y%m%dT%H%M%S')}",
+             f"SUMMARY:{inst.summary}"]
+    if inst.rrule:
+        lines.append(f"RRULE:{inst.rrule}")
+    return "\r\n".join(lines + ["END:VEVENT", "END:VCALENDAR", ""])
+
+
 class Svc:
     tz_name = "America/Denver"
     def calendars(self): return [CAL, WORK]
@@ -29,6 +40,22 @@ class Svc:
     def get_calendar(self, n):
         return {"": CAL, None: CAL, "personal": CAL, "work": WORK}.get((n or "").lower() or None)
     async def find_events(self, start, end, query=None, calendar=None): return []
+    def event_id(self, inst): return event_id(inst)
+    def resolve(self, eid): return None
+    async def load_target(self, ref, instance=None): return instance, _ics(instance), '"e"'
+
+
+class ScriptedSvc(Svc):
+    """find_events returns fixed events and registers them so ids resolve."""
+    def __init__(self, events):
+        self.events, self.reg = events, {}
+
+    async def find_events(self, start, end, query=None, calendar=None):
+        for e in self.events:
+            self.reg[event_id(e)] = (EventRef("Personal", e.href, e.uid, e.start, e.recurring), e)
+        return self.events
+
+    def resolve(self, eid): return self.reg.get(eid)
 
 
 def _backend():
@@ -91,3 +118,42 @@ async def test_full_agent_roundtrip():
             "@alex:x", on_propose)
     assert len(proposals) == 1 and out.strip()
     assert proposals[0].event.start == datetime(2026, 12, 22, 15, 0, tzinfo=DEN)
+    assert "React" not in out and "📅" not in out  # does not imitate the card
+
+
+def _inst(uid, summary, start, end, **kw):
+    return EventInstance(uid, summary, start, end, href=f"https://x/p/{uid}.ics",
+                         calendar="Personal", **kw)
+
+
+async def _agent_run(text, events):
+    proposals = []
+
+    async def on_propose(p):
+        proposals.append(p)
+        return "proposal shown; awaiting confirmation"
+
+    svc = ScriptedSvc(events)
+    async with aiohttp.ClientSession() as http:
+        out = await Agent(_backend(), svc, http).run(
+            build_system_prompt("Calendar Agent", NOW, svc),
+            [{"role": "user", "content": text}], "@alex:x", on_propose)
+    return proposals, out
+
+
+async def test_move_dentist_to_4pm():
+    dentist = _inst("d1", "Dentist", datetime(2026, 12, 22, 15, tzinfo=DEN),
+                    datetime(2026, 12, 22, 16, tzinfo=DEN))
+    proposals, _ = await _agent_run("alex: move my dentist appointment to 4pm", [dentist])
+    assert len(proposals) == 1 and proposals[0].action == "update"
+    p = proposals[0]
+    assert p.uid == "d1" and p.changes.start == datetime(2026, 12, 22, 16, tzinfo=DEN)
+
+
+async def test_cancel_next_weeks_standup_only():
+    standup = _inst("s1", "Standup", datetime(2026, 12, 22, 9, tzinfo=DEN),
+                    datetime(2026, 12, 22, 9, 15, tzinfo=DEN), recurring=True,
+                    rrule="FREQ=WEEKLY;BYDAY=TU")
+    proposals, _ = await _agent_run("alex: cancel next week's standup only", [standup])
+    assert len(proposals) == 1 and proposals[0].action == "delete"
+    assert proposals[0].scope == "occurrence" and proposals[0].uid == "s1"

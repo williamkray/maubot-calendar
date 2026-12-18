@@ -30,6 +30,10 @@ class CalDAVError(Exception):
         self.status = status
 
 
+class StaleEventError(CalDAVError):
+    """The event on the server no longer matches what the user was shown."""
+
+
 def _q(ns: str, name: str) -> str:
     return f"{{{ns}}}{name}"
 
@@ -232,7 +236,7 @@ class CalDAVClient:
 
     async def _request(self, method: str, url: str, *, body: bytes | str | None = None,
                        headers: Optional[dict] = None, ok: tuple[int, ...] = (200, 207),
-                       what: str = "") -> tuple[int, str]:
+                       what: str = "", out_headers: Optional[dict] = None) -> tuple[int, str]:
         what = what or method
         try:
             async with self.http.request(
@@ -240,6 +244,9 @@ class CalDAVClient:
                     timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)) as resp:
                 status = resp.status
                 text = await resp.text()
+                if out_headers is not None:
+                    out_headers.update(
+                        (k.lower(), v) for k, v in (getattr(resp, "headers", None) or {}).items())
         except asyncio.TimeoutError as e:
             raise CalDAVError(f"CalDAV {what} timed out after {REQUEST_TIMEOUT}s: {url}") from e
         except aiohttp.ClientError as e:
@@ -325,3 +332,57 @@ class CalDAVClient:
             headers={"Content-Type": "text/calendar; charset=utf-8", "If-None-Match": "*"},
             ok=(201, 204), what="PUT")
         return url
+
+
+    # ---- v0.2: read / update / delete a single resource ----
+
+    def _resource_url(self, href: str) -> str:
+        return self._check_origin(resolve_href(self.url, href))
+
+    @staticmethod
+    def _if_match(etag: Optional[str]) -> dict:
+        """If-Match header for an ETag exactly as the server sent it (quotes included).
+
+        No ETag (server did not send one) -> header omitted: the write is unconditional.
+        Weak ETags (W/"...") are also omitted: If-Match uses strong comparison (RFC 7232 3.1),
+        so a compliant server would answer 412 for a weak validator every time. Both cases lose
+        lost-update protection, but keep editing working on such servers."""
+        if not etag or etag.startswith(("W/", "w/")):
+            return {}
+        return {"If-Match": etag}
+
+    async def get(self, href: str) -> tuple[str, Optional[str]]:
+        """GET the .ics resource; returns (ics text, ETag or None). 404 -> CalDAVError(404)."""
+        url = self._resource_url(href)
+        hdrs: dict = {}
+        _, text = await self._request("GET", url, ok=(200,), what="GET", out_headers=hdrs)
+        return text, hdrs.get("etag") or None
+
+    async def put_existing(self, href: str, ics: str, etag: Optional[str]) -> Optional[str]:
+        """Overwrite an existing resource, conditional on `etag` (see _if_match). Returns the
+        new ETag if the server sends one. 412 -> CalDAVError(412, event changed on the server)."""
+        url = self._resource_url(href)
+        hdrs: dict = {}
+        try:
+            await self._request(
+                "PUT", url, body=ics.encode("utf-8"),
+                headers={"Content-Type": "text/calendar; charset=utf-8", **self._if_match(etag)},
+                ok=(200, 201, 204), what="PUT", out_headers=hdrs)
+        except CalDAVError as e:
+            if e.status == 412:
+                raise CalDAVError("CalDAV precondition failed (412): the event changed on "
+                                  "the server since it was read", 412) from e
+            raise
+        return hdrs.get("etag") or None
+
+    async def delete(self, href: str, etag: Optional[str]) -> None:
+        """DELETE conditional on `etag`. 404 counts as success (already gone); 412 raises."""
+        url = self._resource_url(href)
+        try:
+            await self._request("DELETE", url, headers=self._if_match(etag),
+                                ok=(200, 202, 204, 404), what="DELETE")
+        except CalDAVError as e:
+            if e.status == 412:
+                raise CalDAVError("CalDAV precondition failed (412): the event changed on "
+                                  "the server since it was read", 412) from e
+            raise

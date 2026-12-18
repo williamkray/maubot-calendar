@@ -3,6 +3,7 @@ See SPEC.md §3.6, §3.7."""
 from __future__ import annotations
 
 import calendar as _calendar
+import hashlib
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, tzinfo
@@ -161,6 +162,17 @@ def _utc_stamp(dt: datetime) -> str:
     return dt.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
 
 
+def _trigger(minutes: int) -> str:
+    """Duration value for a VALARM TRIGGER `minutes` before start (0 -> "PT0M")."""
+    if minutes == 0:
+        return "PT0M"
+    if minutes % 1440 == 0:
+        return f"-P{minutes // 1440}D"
+    if minutes % 60 == 0:
+        return f"-PT{minutes // 60}H"
+    return f"-PT{minutes}M"
+
+
 def build_event(ev: NewEvent, uid: str, dtstamp: datetime) -> str:
     """Full VCALENDAR text (CRLF line endings, folded) with optional VTIMEZONE + one VEVENT:
     UID, DTSTAMP/CREATED (UTC Z), DTSTART/DTEND (TZID=... local, or VALUE=DATE for
@@ -196,6 +208,16 @@ def build_event(ev: NewEvent, uid: str, dtstamp: datetime) -> str:
         lines.append(f"DESCRIPTION:{escape_text(ev.description)}")
     if ev.created_by:
         lines.append(f"X-MAUBOT-CREATED-BY:{escape_text(ev.created_by)}")
+    if ev.rrule and ev.rrule.strip():
+        rule = ev.rrule.strip()
+        if rule.upper().startswith("RRULE:"):
+            rule = rule[6:]
+        lines.append(f"RRULE:{rule}")
+    for minutes in ev.reminders:
+        if isinstance(minutes, bool) or not isinstance(minutes, int) or minutes < 0:
+            continue
+        lines += ["BEGIN:VALARM", "ACTION:DISPLAY", f"DESCRIPTION:{escape_text(ev.title)}",
+                  f"TRIGGER:{_trigger(minutes)}", "END:VALARM"]
     lines += ["END:VEVENT", "END:VCALENDAR"]
     return "\r\n".join(fold_line(x) for x in lines) + "\r\n"
 
@@ -306,6 +328,11 @@ def _iana_name(candidate: Optional[str]) -> Optional[str]:
                 if get_tz(alt) is not None:
                     return alt
     return None
+
+
+def iana_name(candidate: Optional[str]) -> Optional[str]:
+    """Public alias of _iana_name."""
+    return _iana_name(candidate)
 
 
 def _vtz_map(vtzs: list[list[Prop]]) -> dict[str, str]:
@@ -554,12 +581,16 @@ def _parse_events(ics, default_tz, ws, we, href, calendar) -> list[EventInstance
     results: list[EventInstance] = []
     budget = [_MAX_TOTAL_ITERATIONS]
 
-    def emit(ev: _Ev, start, end, recurring: bool) -> None:
+    master_rrule = {m.uid: m.rrule for m in masters if m.rrule}
+
+    def emit(ev: _Ev, start, end, recurring: bool, override: bool = False) -> None:
         uid = "" if ev.uid.startswith("__no_uid_") else ev.uid
+        rule = (ev.rrule or master_rrule.get(ev.uid) or "") if recurring else ""
         results.append(EventInstance(
             uid=uid, summary=ev.summary, start=start, end=end, all_day=ev.all_day,
             location=ev.location, description=ev.description, recurring=recurring,
-            href=href, calendar=calendar))
+            href=href, calendar=calendar, rrule=rule,
+            recurrence_id=ev.rid[0] if override and ev.rid else start, override=override))
 
     def in_window(start, end) -> bool:
         return _overlaps(_as_dt(start, default_tz), _as_dt(end, default_tz), ws, we)
@@ -616,7 +647,7 @@ def _parse_events(ics, default_tz, ws, we, href, calendar) -> list[EventInstance
                 continue
             try:
                 if in_window(o.start, o.end):
-                    emit(o, o.start, o.end, True)
+                    emit(o, o.start, o.end, True, override=True)
             except Exception:
                 continue
 
@@ -639,3 +670,859 @@ def parse_vtimezone_tzid(vcal: str) -> Optional[str]:
                 if found:
                     return found
     return None
+
+
+# --------------------------------------------------------------------------- v0.2: recurrence
+
+_WEEKDAYS = {"MO": "MO", "TU": "TU", "WE": "WE", "TH": "TH", "FR": "FR", "SA": "SA", "SU": "SU",
+             "MON": "MO", "TUE": "TU", "WED": "WE", "THU": "TH", "FRI": "FR", "SAT": "SA",
+             "SUN": "SU", "MONDAY": "MO", "TUESDAY": "TU", "WEDNESDAY": "WE",
+             "THURSDAY": "TH", "FRIDAY": "FR", "SATURDAY": "SA", "SUNDAY": "SU",
+             "TUES": "TU", "WEDS": "WE", "THUR": "TH", "THURS": "TH"}
+_FREQS = ("DAILY", "WEEKLY", "MONTHLY", "YEARLY")
+
+
+def _as_int(value, what: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{what} must be a whole number")
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, str) and re.fullmatch(r"\s*[+-]?\d+\s*", value):
+        value = int(value)
+    if not isinstance(value, int):
+        raise ValueError(f"{what} must be a whole number")
+    return value
+
+
+def rrule_from_spec(spec: dict, start) -> str:
+    """Structured recurrence from the LLM -> RRULE value (no "RRULE:" prefix).
+    spec keys: freq ("daily"|"weekly"|"monthly"|"yearly", required), interval (int >= 1),
+    by_weekday (list of "MO".."SU"; also accept "monday"/"mon", case-insensitive),
+    by_monthday (list of ints 1..31 or -1..-31), count (int 1..1000), until ("YYYY-MM-DD",
+    inclusive). count and until are mutually exclusive. `start` is the event's DTSTART (aware
+    datetime or date): for timed events UNTIL is the end of that local day converted to UTC
+    (YYYYMMDDTHHMMSSZ, per RFC 5545 when DTSTART has a TZID); for all-day UNTIL is a DATE.
+    Raises ValueError with a short human message on invalid input."""
+    if not isinstance(spec, dict):
+        raise ValueError("recurrence must be an object")
+    freq = str(spec.get("freq") or "").strip().upper()
+    if freq not in _FREQS:
+        raise ValueError("recurrence freq must be daily, weekly, monthly or yearly")
+    parts = [f"FREQ={freq}"]
+
+    interval = spec.get("interval")
+    if interval is not None:
+        interval = _as_int(interval, "interval")
+        if interval < 1:
+            raise ValueError("interval must be at least 1")
+        if interval > 1:
+            parts.append(f"INTERVAL={interval}")
+
+    wd = spec.get("by_weekday")
+    if wd:
+        if isinstance(wd, str):
+            wd = [wd]
+        days: list[str] = []
+        for w in wd:
+            code = _WEEKDAYS.get(str(w).strip().upper())
+            if code is None:
+                raise ValueError(f"bad weekday {w!r}; use Mon..Sun")
+            if code not in days:
+                days.append(code)
+        parts.append("BYDAY=" + ",".join(days))
+
+    md = spec.get("by_monthday")
+    if md:
+        if isinstance(md, (int, str)):
+            md = [md]
+        if freq == "WEEKLY":
+            raise ValueError("by_monthday cannot be used with weekly recurrence")
+        nums: list[int] = []
+        for m in md:
+            n = _as_int(m, "by_monthday")
+            if n == 0 or abs(n) > 31:
+                raise ValueError("by_monthday values must be 1..31 or -1..-31")
+            if n not in nums:
+                nums.append(n)
+        parts.append("BYMONTHDAY=" + ",".join(str(n) for n in nums))
+
+    count = spec.get("count")
+    until = spec.get("until")
+    if count is not None and until:
+        raise ValueError("use either count or until, not both")
+    if count is not None:
+        count = _as_int(count, "count")
+        if not 1 <= count <= 1000:
+            raise ValueError("count must be between 1 and 1000")
+        parts.append(f"COUNT={count}")
+    elif until:
+        try:
+            until_d = datetime.strptime(str(until).strip(), "%Y-%m-%d").date()
+        except ValueError:
+            raise ValueError("until must be a date like YYYY-MM-DD") from None
+        if isinstance(start, datetime):
+            if until_d < start.date():
+                raise ValueError("until is before the event start")
+            zone = start.tzinfo or UTC
+            end_of_day = datetime.combine(until_d, time(23, 59, 59), tzinfo=zone)
+            parts.append("UNTIL=" + _utc_stamp(end_of_day))
+        else:
+            if isinstance(start, date) and until_d < start:
+                raise ValueError("until is before the event start")
+            parts.append("UNTIL=" + until_d.strftime("%Y%m%d"))
+    return ";".join(parts)
+
+
+_DAY_LABEL = {"MO": "Mon", "TU": "Tue", "WE": "Wed", "TH": "Thu", "FR": "Fri", "SA": "Sat",
+              "SU": "Sun"}
+_UNIT = {"DAILY": "day", "WEEKLY": "week", "MONTHLY": "month", "YEARLY": "year"}
+_MONTH_LABEL = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov",
+                "Dec"]
+
+
+def _ordinal(n: int) -> str:
+    if n == -1:
+        return "last"
+    if n < 0:
+        return f"{_ordinal(-n)} to last"
+    suffix = "th" if 10 <= n % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{suffix}"
+
+
+def _describe_until(v: str, tz: Optional[tzinfo]) -> str:
+    v = v.strip()
+    if re.fullmatch(r"\d{8}", v):
+        d = datetime.strptime(v, "%Y%m%d").date()
+    else:
+        dt = datetime.strptime(v[:15], "%Y%m%dT%H%M%S")
+        if v.upper().endswith("Z"):
+            if tz is not None:
+                dt = dt.replace(tzinfo=UTC).astimezone(tz).replace(tzinfo=None)
+            elif dt.hour < 12:
+                # Our own timed UNTIL is local end-of-day in UTC; for zones west of UTC that
+                # lands early the next UTC day, so show the previous day.
+                dt -= timedelta(days=1)
+        d = dt.date()
+    return d.strftime("%a %Y-%m-%d")
+
+
+def describe_rrule(rrule: str, tz: Optional[tzinfo] = None) -> str:
+    """Human text for an RRULE value, e.g. "every 2 weeks on Mon, Wed until Sun 2027-03-01",
+    "daily, 10 times", "monthly on day 15", "yearly". Never raises; falls back to the raw rule.
+    `tz` (optional) is used to render a UTC UNTIL as a local date; without it a heuristic is used."""
+    raw = rrule if isinstance(rrule, str) else ""
+    try:
+        rule = raw.strip()
+        if rule.upper().startswith("RRULE:"):
+            rule = rule[6:]
+        kv: dict[str, str] = {}
+        for part in rule.split(";"):
+            if not part.strip():
+                continue
+            k, sep, v = part.partition("=")
+            if not sep:
+                raise ValueError(part)
+            kv[k.strip().upper()] = v.strip()
+        freq = kv["FREQ"].upper()
+        if freq not in _UNIT:
+            raise ValueError(freq)
+        interval = int(kv.get("INTERVAL", "1"))
+        if interval < 1:
+            raise ValueError("interval")
+        if interval == 1:
+            text = {"DAILY": "daily", "WEEKLY": "weekly", "MONTHLY": "monthly",
+                    "YEARLY": "yearly"}[freq]
+        else:
+            text = f"every {interval} {_UNIT[freq]}s"
+        if kv.get("BYMONTH"):
+            months = [_MONTH_LABEL[int(m) - 1] for m in kv["BYMONTH"].split(",")]
+            text += " in " + ", ".join(months)
+        if kv.get("BYDAY"):
+            labels = []
+            for d in kv["BYDAY"].split(","):
+                m = re.fullmatch(r"([+-]?\d{1,2})?([A-Za-z]{2})", d.strip())
+                if not m or m.group(2).upper() not in _DAY_LABEL:
+                    raise ValueError(d)
+                label = _DAY_LABEL[m.group(2).upper()]
+                labels.append(f"{_ordinal(int(m.group(1)))} {label}" if m.group(1) else label)
+            text += " on " + ", ".join(labels)
+        if kv.get("BYMONTHDAY"):
+            nums = [int(n) for n in kv["BYMONTHDAY"].split(",")]
+            if len(nums) == 1 and nums[0] > 0:
+                text += f" on day {nums[0]}"
+            else:
+                text += " on the " + ", ".join(
+                    _ordinal(n) for n in nums) + " day"
+        if "COUNT" in kv:
+            n = int(kv["COUNT"])
+            text += ", once" if n == 1 else f", {n} times"
+        elif "UNTIL" in kv:
+            text += " until " + _describe_until(kv["UNTIL"], tz)
+        return text
+    except Exception:
+        return raw
+
+
+# --------------------------------------------------------------------------- v0.2: editing
+
+
+class _Block:
+    """A BEGIN..END component in the unfolded line tree. children: str lines or _Blocks."""
+    def __init__(self, begin: str):
+        self.begin = begin
+        self.children: list = []
+        self.end: Optional[str] = None
+
+    @property
+    def name(self) -> str:
+        return self.begin.split(":", 1)[1].strip().upper()
+
+    def flatten(self, out: list[str]) -> None:
+        out.append(self.begin)
+        for c in self.children:
+            if isinstance(c, _Block):
+                c.flatten(out)
+            else:
+                out.append(c)
+        if self.end is not None:
+            out.append(self.end)
+
+
+def _parse_tree(ics: str) -> _Block:
+    root = _Block("BEGIN:ROOT")
+    stack = [root]
+    for line in _unfold(ics or ""):
+        up = line.upper()
+        if up.startswith("BEGIN:"):
+            b = _Block(line)
+            stack[-1].children.append(b)
+            stack.append(b)
+        elif up.startswith("END:") and len(stack) > 1:
+            comp = line.split(":", 1)[1].strip().upper()
+            idx = next((k for k in range(len(stack) - 1, 0, -1) if stack[k].name == comp), None)
+            if idx is None:
+                stack[-1].children.append(line)
+                continue
+            del stack[idx + 1:]
+            stack.pop().end = line
+        else:
+            stack[-1].children.append(line)
+    return root
+
+
+def _flat(root: _Block) -> list[str]:
+    out: list[str] = []
+    for c in root.children:
+        if isinstance(c, _Block):
+            c.flatten(out)
+        else:
+            out.append(c)
+    return out
+
+
+def _render(root: _Block) -> str:
+    return "\r\n".join(fold_line(x) for x in _flat(root)) + "\r\n"
+
+
+def _walk_vevents(block: _Block):
+    """Yield (parent, vevent) for every VEVENT, not descending into VEVENTs."""
+    for c in list(block.children):
+        if isinstance(c, _Block):
+            if c.name == "VEVENT":
+                yield block, c
+            else:
+                yield from _walk_vevents(c)
+
+
+def _own(block: _Block) -> list[tuple[int, str, Prop]]:
+    """(index in children, line, parsed prop) of the component's own property lines."""
+    out = []
+    for i, c in enumerate(block.children):
+        if isinstance(c, str):
+            p = _parse_prop(c)
+            if p is not None:
+                out.append((i, c, p))
+    return out
+
+
+def _find_master(root: _Block, uid: str) -> _Block:
+    want = uid.strip()
+    for _parent, ev in _walk_vevents(root):
+        props = [p for _i, _l, p in _own(ev)]
+        if _first(props, "RECURRENCE-ID") is None and \
+                _text(props, "UID").strip() == want and want:
+            return ev
+    raise ValueError(f"event with UID {uid!r} not found")
+
+
+def _head(line: str) -> str:
+    """Property name plus raw params of a content line (everything before the value colon)."""
+    quoted = False
+    for i, ch in enumerate(line):
+        if ch == '"':
+            quoted = not quoted
+        elif ch == ":" and not quoted:
+            return line[:i]
+    return line
+
+
+def _set_prop(ev: _Block, name: str, value: Optional[str]) -> None:
+    """Set (or with value None remove) an own text-ish property, keeping the first line's
+    params; duplicates are dropped. Appends before END if absent."""
+    idxs = [i for i, _l, p in _own(ev) if p[0] == name]
+    if idxs:
+        first = idxs[0]
+        head = _head(ev.children[first])
+        for i in reversed(idxs[1:]):
+            del ev.children[i]
+        if value is None:
+            del ev.children[first]
+        else:
+            ev.children[first] = f"{head}:{value}"
+    elif value is not None:
+        ev.children.append(f"{name}:{value}")
+
+
+def _bump(ev: _Block, dtstamp: datetime) -> None:
+    seq = _first([p for _i, _l, p in _own(ev)], "SEQUENCE")
+    try:
+        n = int(seq[2].strip()) if seq else 0
+    except ValueError:
+        n = 0
+    stamp = _utc_stamp(dtstamp)
+    _set_prop(ev, "SEQUENCE", str(max(n, 0) + 1))
+    _set_prop(ev, "LAST-MODIFIED", stamp)
+    _set_prop(ev, "DTSTAMP", stamp)
+
+
+def _dt_line(name: str, value, all_day: bool, tzname: Optional[str]) -> str:
+    if all_day:
+        d = value.date() if isinstance(value, datetime) else value
+        return f"{name};VALUE=DATE:{d.strftime('%Y%m%d')}"
+    if tzname is None:
+        return f"{name}:{value.replace(tzinfo=None).strftime('%Y%m%dT%H%M%S')}"
+    if tzname == "UTC":
+        return f"{name}:{_utc_stamp(value)}"
+    return f"{name};TZID={tzname}:{value.strftime('%Y%m%dT%H%M%S')}"
+
+
+def _vtz_ids(root: _Block) -> set[str]:
+    ids = set()
+    for c in root.children:
+        if isinstance(c, _Block):
+            for sub in ([c] if c.name == "VTIMEZONE" else c.children):
+                if isinstance(sub, _Block) and sub.name == "VTIMEZONE":
+                    for line in sub.children:
+                        if isinstance(line, str) and line.upper().startswith("TZID"):
+                            p = _parse_prop(line)
+                            if p and p[0] == "TZID":
+                                ids.add(p[2].strip())
+    return ids
+
+
+def _ensure_vtimezone(root: _Block, vcal: _Block, tzid: str, year: int) -> None:
+    if tzid in _vtz_ids(root) or get_tz(tzid) is None or get_tz(tzid) is UTC:
+        return
+    lines = vtimezone(tzid, year)
+    if not lines:
+        return
+    sub = _parse_tree("\n".join(lines)).children[0]
+    idx = next((i for i, c in enumerate(vcal.children)
+                if isinstance(c, _Block) and c.name == "VEVENT"), len(vcal.children))
+    vcal.children.insert(idx, sub)
+
+
+def _owner(root: _Block, ev: _Block) -> _Block:
+    for parent, e in _walk_vevents(root):
+        if e is ev:
+            return parent
+    return root
+
+
+def update_event(ics: str, uid: str, changes, dtstamp: datetime) -> str:
+    """Apply models.EventChanges to the MASTER VEVENT (no RECURRENCE-ID) with this UID and return
+    the new VCALENDAR text. Preserve every other line and component verbatim (attendees, VALARMs,
+    X- props, other VEVENTs/overrides, unknown params). Rewrites only the changed properties
+    (SUMMARY/LOCATION/DESCRIPTION/DTSTART/DTEND; drops DURATION if DTEND is written). If start
+    changes and changes.end is None, keep the original duration. Switching to/from all-day is
+    supported. Adds a VTIMEZONE for a new tzid if not already present. Increments SEQUENCE
+    (0 if absent), sets DTSTAMP and LAST-MODIFIED to dtstamp (UTC). Output is folded, CRLF.
+    Raises ValueError if the UID (master) is not found.
+
+    Notes: a tzid-only change relabels the wall-clock time in the new zone (same local time,
+    new zone). Timed->all-day without an end spans ceil(duration in days) days (min 1);
+    all-day->timed without a start uses 09:00 and, without an end, one hour; with no tzid
+    (and none on the original) the result is written in UTC."""
+    root = _parse_tree(ics)
+    ev = _find_master(root, uid)
+    vcal = _owner(root, ev)
+    own_props = [p for _i, _l, p in _own(ev)]
+    vtz_map = _vtz_map(_components("\n".join(_flat(root)))[1])
+
+    if changes.title is not None:
+        _set_prop(ev, "SUMMARY", escape_text(changes.title))
+    if changes.location is not None:
+        _set_prop(ev, "LOCATION", escape_text(changes.location) or None)
+    if changes.description is not None:
+        _set_prop(ev, "DESCRIPTION", escape_text(changes.description) or None)
+
+    _update_times(root, vcal, ev, own_props, vtz_map, changes, dtstamp)
+    _bump(ev, dtstamp)
+    return _render(root)
+
+
+def _strict_zone(tzid: str, vtz_map: dict[str, str]) -> tzinfo:
+    """Zone for a TZID, or ValueError (never a silent UTC/default fallback)."""
+    name = _iana_name(tzid) or vtz_map.get(tzid.strip())
+    zone = get_tz(name)
+    if zone is None:
+        raise ValueError(f"unresolvable timezone {tzid!r}")
+    return zone
+
+
+def _is_recurring_props(props: list[Prop]) -> bool:
+    return _first(props, "RRULE") is not None or _first(props, "RDATE") is not None
+
+
+def master_tz_status(ics: str, uid: str) -> tuple[Optional[str], bool]:
+    """(DTSTART's TZID or None, resolvable). Resolvable means every TZID used by the master
+    (DTSTART, DTEND, EXDATE, RDATE) and its overrides' RECURRENCE-IDs maps to a known zone,
+    directly or via the embedded VTIMEZONE's X-LIC-LOCATION. When something is unresolvable
+    the returned TZID is the offending one. Raises ValueError if the master is not found."""
+    root = _parse_tree(ics)
+    ev = _find_master(root, uid)
+    vtz_map = _vtz_map(_components("\n".join(_flat(root)))[1])
+    own = [p for _i, _l, p in _own(ev)]
+    ds = _first(own, "DTSTART")
+    main = (ds[1].get("TZID") or None) if ds else None
+    props = [p for p in own if p[0] in ("DTSTART", "DTEND", "EXDATE", "RDATE")]
+    want = uid.strip()
+    for _parent, other in _walk_vevents(root):
+        if other is ev:
+            continue
+        op = [p for _i, _l, p in _own(other)]
+        if _text(op, "UID").strip() == want:
+            props += [p for p in op if p[0] == "RECURRENCE-ID"]
+    for p in props:
+        tzid = p[1].get("TZID")
+        if tzid and not (_iana_name(tzid) or vtz_map.get(tzid.strip())):
+            return tzid, False
+    return main, True
+
+
+def master_zone_name(ics: str, uid: str) -> Optional[str]:
+    """Zone name for the master's DTSTART TZID, resolved the way edits resolve it: the TZID itself
+    (libical '/prefix/.../Area/City' tolerated) or its embedded VTIMEZONE's X-LIC-LOCATION. None
+    for floating/UTC/all-day DTSTART or an unresolvable TZID. ValueError if the master is absent."""
+    root = _parse_tree(ics)
+    ev = _find_master(root, uid)
+    vtz_map = _vtz_map(_components("\n".join(_flat(root)))[1])
+    ds = _first([p for _i, _l, p in _own(ev)], "DTSTART")
+    tzid = (ds[1].get("TZID") or None) if ds else None
+    if not tzid:
+        return None
+    return _iana_name(tzid) or _iana_name(vtz_map.get(tzid.strip()))
+
+
+def has_attendees(ics: str, uid: str) -> bool:
+    """True if the event (master or any override of this UID) has an ATTENDEE property, i.e. a
+    meeting that other people were invited to. Raises ValueError if the master is not found."""
+    root = _parse_tree(ics)
+    _find_master(root, uid)
+    want = uid.strip()
+    for _parent, ev in _walk_vevents(root):
+        props = [p for _i, _l, p in _own(ev)]
+        if _text(props, "UID").strip() == want and _first(props, "ATTENDEE") is not None:
+            return True
+    return False
+
+
+def ics_digest(ics: str) -> str:
+    return hashlib.sha256((ics or "").encode("utf-8")).hexdigest()
+
+
+def _shift_exclusions(root, ev, vtz_map, shift: timedelta, zone: Optional[tzinfo],
+                      tzname: Optional[str]) -> None:
+    """The master's DTSTART moved by the wall-clock `shift` (time of day only): shift its EXDATE
+    values and the RECURRENCE-ID of its overrides by the same delta so excluded/overridden
+    occurrences stay excluded/overridden. `zone`/`tzname`: the master's zone (None: floating)."""
+
+    def fmt(x: datetime) -> str:
+        if tzname == "UTC":
+            return _utc_stamp(x.replace(tzinfo=UTC))
+        return x.strftime("%Y%m%dT%H%M%S")
+
+    def head(name: str) -> str:
+        if tzname in (None, "UTC"):
+            return name
+        return f"{name};TZID={tzname}"
+
+    def convert(line: str, prop) -> str:
+        vals = []
+        for v in prop[2].split(","):
+            if not v.strip():
+                continue
+            val, is_date = _parse_dt(v, prop[1], vtz_map, zone or UTC)
+            if is_date:
+                return line  # a DATE exclusion on a timed series is unaffected by a time shift
+            if zone is not None:
+                val = val.astimezone(zone)
+            vals.append(fmt(val.replace(tzinfo=None) + shift))
+        return f"{head(prop[0])}:{','.join(vals)}" if vals else line
+
+    for i, line, prop in _own(ev):
+        if prop[0] == "EXDATE":
+            ev.children[i] = convert(line, prop)
+    uid = _text([p for _i, _l, p in _own(ev)], "UID").strip()
+    for _parent, other in _walk_vevents(root):
+        if other is ev:
+            continue
+        props = [p for _i, _l, p in _own(other)]
+        if _first(props, "RECURRENCE-ID") is None or _text(props, "UID").strip() != uid:
+            continue
+        for i, line, prop in _own(other):
+            if prop[0] == "RECURRENCE-ID":
+                other.children[i] = convert(line, prop)
+
+
+def _exclusion_values(root, ev, uid: str):
+    """Yield (prop, raw value) for the master's EXDATEs and its overrides' RECURRENCE-IDs."""
+    for _i, _line, prop in _own(ev):
+        if prop[0] == "EXDATE":
+            for v in prop[2].split(","):
+                if v.strip():
+                    yield prop, v.strip()
+    for _parent, other in _walk_vevents(root):
+        if other is ev:
+            continue
+        props = [p for _i, _l, p in _own(other)]
+        if _first(props, "RECURRENCE-ID") is None or _text(props, "UID").strip() != uid:
+            continue
+        for p in props:
+            if p[0] == "RECURRENCE-ID":
+                yield p, p[2].strip()
+
+
+def _is_floating_value(prop, value: str) -> Optional[bool]:
+    """True: floating date-time; False: zoned/UTC date-time; None: a DATE value."""
+    if prop[1].get("VALUE", "").upper() == "DATE" or re.fullmatch(r"\d{8}", value):
+        return None
+    return not (value.upper().endswith("Z") or prop[1].get("TZID"))
+
+
+def _check_shift_safety(root, ev, uid: str, zone: Optional[tzinfo]) -> None:
+    for prop, value in _exclusion_values(root, ev, uid):
+        if prop[0] == "RECURRENCE-ID" and prop[1].get("RANGE", "").upper() == "THISANDFUTURE":
+            raise ValueError("can't shift a series that has THISANDFUTURE overrides")
+        if zone is None and _is_floating_value(prop, value) is False:
+            raise ValueError("can't safely shift a floating-time series with zoned exclusions")
+
+
+def _far_exclusion(root, ev, vtz_map, uid: str, start) -> Optional[date]:
+    limit = start.date() + timedelta(days=5 * 366)
+    best = None
+    for prop, value in _exclusion_values(root, ev, uid):
+        try:
+            d, is_date = _parse_dt(value, prop[1], vtz_map, UTC)
+        except ValueError:
+            continue
+        d = d if is_date else d.date()
+        if d > limit and (best is None or d < best):
+            best = d
+    return best
+
+
+def _occurrence_days(ics: str, uid: str, zone: Optional[tzinfo], start, now: datetime,
+                     far: Optional[date]) -> list:
+    """Occurrence days over several windows (one sorted list each): 5 years from DTSTART,
+    now +/- 400 days, and ~2 years from 60 days before `far` (first exclusion >5y after DTSTART)."""
+    ws = datetime.combine(start.date() - timedelta(days=2), time(), tzinfo=UTC)
+    nd = now.astimezone(UTC).date() if now.tzinfo else now.date()
+    windows = [(ws, ws + timedelta(days=5 * 366)),
+               (datetime.combine(nd - timedelta(days=400), time(), tzinfo=UTC),
+                datetime.combine(nd + timedelta(days=400), time(), tzinfo=UTC))]
+    if far is not None:
+        fs = datetime.combine(far - timedelta(days=60), time(), tzinfo=UTC)
+        windows.append((fs, fs + timedelta(days=730)))
+    out = []
+    for a, b in windows:
+        days = []
+        for i in _parse_events(ics, zone or UTC, a, b, None, ""):
+            if i.uid == uid:
+                r = i.recurrence_id
+                days.append(r.date() if isinstance(r, datetime) else r)
+        out.append(sorted(days))
+    return out
+
+
+def _update_series_times(root, vcal, ev, own_props, vtz_map, ch, orig, orig_tzname,
+                         dtstamp: datetime) -> None:
+    """Time-of-day / duration edit of the master (recurring or not): DTSTART moves by the
+    wall-clock `ch.shift` (its date never changes), DTEND = new DTSTART + new duration."""
+    if orig.all_day:
+        raise ValueError("cannot change the time of an all-day event")
+    if ch.start is not None or ch.end is not None or ch.all_day or ch.tzid is not None:
+        raise ValueError("shift/duration cannot be combined with start/end/timezone changes")
+    if ch.shift is not None and _first(own_props, "RDATE") is not None:
+        raise ValueError("series with explicit extra dates (RDATE) can't change time of day")
+    if ch.duration is not None and ch.duration <= timedelta(0):
+        raise ValueError("duration must be positive")
+    if orig_tzname is None:
+        zone: Optional[tzinfo] = None
+    elif orig_tzname == "UTC":
+        zone = UTC
+    else:
+        zone = _strict_zone(orig_tzname, vtz_map)
+    o_start = orig.start.replace(tzinfo=None) if zone is None else orig.start.astimezone(zone).replace(tzinfo=None)
+    o_end = orig.end.replace(tzinfo=None) if zone is None else orig.end.astimezone(zone).replace(tzinfo=None)
+    shift = ch.shift or timedelta(0)
+    n_start = o_start + shift
+    if n_start.date() != o_start.date():
+        raise ValueError("a series edit can't move the start to a different day")
+    ds_idx, ds_line, _ds = next((i, l, p) for i, l, p in _own(ev) if p[0] == "DTSTART")
+    de_old = [i for i, _l, p in _own(ev) if p[0] in ("DTEND", "DURATION")]
+    if ch.duration is None and not de_old:
+        n_end = None  # no explicit end originally: leave it implicit
+    else:
+        n_end = n_start + (ch.duration if ch.duration is not None else (o_end - o_start))
+
+    before = None
+    if _is_recurring_props(own_props) and shift:
+        uid = _text(own_props, "UID").strip()
+        _check_shift_safety(root, ev, uid, zone)
+        far = _far_exclusion(root, ev, vtz_map, uid, o_start)
+        before = _occurrence_days(_render(root), uid, zone, o_start, dtstamp, far)
+        _shift_until(ev, o_start, shift, zone)
+        _shift_exclusions(root, ev, vtz_map, shift, zone, orig_tzname)
+
+    def aware(x):
+        return x if zone is None else x.replace(tzinfo=zone)
+
+    if shift:
+        ev.children[ds_idx] = _dt_line("DTSTART", aware(n_start), False, orig_tzname)
+    if ch.duration is not None or shift:
+        for i in sorted(de_old, reverse=True):
+            del ev.children[i]
+        if n_end is not None:
+            insert_at = min(de_old) if de_old else ds_idx + 1
+            ev.children.insert(insert_at, _dt_line("DTEND", aware(n_end), False, orig_tzname))
+    if before is not None:
+        after = _occurrence_days(_render(root), uid, zone, o_start, dtstamp, far)
+        if after != before:
+            raise ValueError("this change would alter which days the series occurs on")
+
+
+def _shift_until(ev, o_start: datetime, shift: timedelta, zone: Optional[tzinfo]) -> None:
+    """A date-time UNTIL moves with the series only if it sits at/after the old start time of day
+    and before the new one on its (local) day, i.e. it was the last occurrence's start. An
+    end-of-day UNTIL, one before the slot, and any negative shift are left unchanged.
+    `o_start`: the naive wall-clock old DTSTART in the master's zone."""
+    old_tod = o_start.time()
+    new_tod = (o_start + shift).time()
+    for i, line, p in _own(ev):
+        if p[0] != "RRULE":
+            continue
+        out = []
+        for part in p[2].split(";"):
+            k, _, v = part.partition("=")
+            if k.upper() == "UNTIL":
+                m = re.fullmatch(r"(\d{8}T\d{6})(Z?)", v.strip(), re.I)
+                if m:
+                    raw = datetime.strptime(m.group(1).upper(), "%Y%m%dT%H%M%S")
+                    is_z = bool(m.group(2))
+                    if is_z:
+                        u = raw.replace(tzinfo=UTC)
+                        if zone is not None:
+                            u = u.astimezone(zone)
+                        u = u.replace(tzinfo=None)
+                    else:
+                        u = raw
+                    if old_tod <= u.time() < new_tod:
+                        u = datetime.combine(u.date(), new_tod)
+                        if is_z:
+                            u = u.replace(tzinfo=zone or UTC).astimezone(UTC).replace(tzinfo=None)
+                        part = f"{k}={u.strftime('%Y%m%dT%H%M%S')}{m.group(2)}"
+            out.append(part)
+        ev.children[i] = f"{_head(line)}:{';'.join(out)}"
+
+
+def _update_times(root, vcal, ev, own_props, vtz_map, ch, dtstamp: datetime) -> None:
+    ds = _first(own_props, "DTSTART")
+    if ds is None:
+        return
+    orig = _read_event(own_props, vtz_map, UTC, "")
+    if orig is None:
+        return
+    orig_all_day = orig.all_day
+    dsval = ds[2].strip()
+    if orig_all_day:
+        orig_tzname = None
+    elif dsval.upper().endswith("Z"):
+        orig_tzname = "UTC"
+    elif ds[1].get("TZID"):
+        orig_tzname = ds[1]["TZID"]
+    else:
+        orig_tzname = None
+
+    if ch.all_day is not None:
+        new_all_day = ch.all_day
+    elif ch.start is not None:
+        new_all_day = not isinstance(ch.start, datetime)
+    else:
+        new_all_day = orig_all_day
+    switch = new_all_day != orig_all_day
+    tz_change = (not new_all_day and ch.tzid is not None and ch.tzid != orig_tzname)
+    series_edit = ch.shift is not None or ch.duration is not None
+    if not (ch.start is not None or ch.end is not None or switch or tz_change or series_edit):
+        return
+    if orig_tzname not in (None, "UTC"):
+        _strict_zone(orig_tzname, vtz_map)  # ValueError rather than a silent UTC fallback
+    if series_edit:
+        _update_series_times(root, vcal, ev, own_props, vtz_map, ch, orig, orig_tzname, dtstamp)
+        return
+    if _is_recurring_props(own_props):
+        raise ValueError("a recurring series can only change time of day or duration "
+                         "(shift/duration), not its dates, timezone or all-day-ness")
+
+    if ch.tzid is not None and not new_all_day and get_tz(ch.tzid) is None:
+        raise ValueError(f"unknown timezone {ch.tzid!r}")
+
+    def as_date(x):
+        return x.date() if isinstance(x, datetime) else x
+
+    o_start, o_end = orig.start, orig.end
+    if new_all_day:
+        if orig_all_day:
+            sd = as_date(ch.start) if ch.start is not None else o_start
+            if ch.end is not None:
+                ed = as_date(ch.end)
+            elif ch.start is not None:
+                ed = sd + (o_end - o_start)
+            else:
+                ed = o_end
+        else:
+            sd = as_date(ch.start) if ch.start is not None else o_start.date()
+            if ch.end is not None:
+                ed = as_date(ch.end)
+            else:
+                span = o_end - o_start
+                days = max(1, -(-span // timedelta(days=1)))
+                ed = sd + timedelta(days=days)
+        if ed <= sd:
+            raise ValueError("end must be after start")
+        s, e, tzname = sd, ed, None
+    else:
+        tzname = ch.tzid if ch.tzid is not None else orig_tzname
+        if switch and tzname is None:
+            tzname = "UTC"
+        zone = None if tzname is None else (UTC if tzname == "UTC" else _strict_zone(tzname, vtz_map))
+
+        def norm(x):
+            if not isinstance(x, datetime):
+                x = datetime.combine(x, time(9, 0))
+            if zone is None:
+                return x.replace(tzinfo=None)
+            return x.astimezone(zone) if x.tzinfo else x.replace(tzinfo=zone)
+
+        if switch:  # all-day -> timed
+            s = norm(ch.start) if ch.start is not None else norm(o_start)
+            e = norm(ch.end) if ch.end is not None else s + timedelta(hours=1)
+        elif ch.start is not None:
+            s = norm(ch.start)
+            e = norm(ch.end) if ch.end is not None else s + (o_end - o_start)
+        else:
+            # tz-only change relabels the wall-clock time; otherwise only the end changes
+            s = o_start.replace(tzinfo=zone)
+            e = norm(ch.end) if ch.end is not None else o_end.replace(tzinfo=zone)
+        if zone is None:
+            s, e = s.replace(tzinfo=None), e.replace(tzinfo=None)
+        if e < s:
+            raise ValueError("end must not be before start")
+
+    write_start = ch.start is not None or switch or tz_change
+    if write_start:
+        ds_line = _dt_line("DTSTART", s, new_all_day, tzname)
+    de_line = _dt_line("DTEND", e, new_all_day, tzname)
+
+    ds_idx = next(i for i, _l, p in _own(ev) if p[0] == "DTSTART")
+    de_old = [i for i, _l, p in _own(ev) if p[0] in ("DTEND", "DURATION")]
+    insert_at = min(de_old) if de_old else ds_idx + 1
+    if write_start:
+        ev.children[ds_idx] = ds_line
+    # remove old DTEND/DURATION, then insert the new DTEND where the first one was
+    for i in sorted(de_old, reverse=True):
+        del ev.children[i]
+    ev.children.insert(insert_at, de_line)
+
+    if not new_all_day and tzname not in (None, "UTC"):
+        _ensure_vtimezone(root, vcal, tzname, s.year - 1)
+
+
+def add_exdate(ics: str, uid: str, occurrence, dtstamp: datetime) -> str:
+    """Exclude one occurrence of the recurring master VEVENT with this UID: append an EXDATE line
+    matching the master's DTSTART form (VALUE=DATE for all-day; TZID=... local time if DTSTART
+    has a TZID; UTC Z if DTSTART is UTC; floating otherwise). `occurrence` is the instance start
+    as returned by parse_events (aware datetime or date). Removes any RECURRENCE-ID override
+    VEVENT for that occurrence. Increments SEQUENCE, sets DTSTAMP/LAST-MODIFIED. Raises
+    ValueError if the UID is not found or the master has no RRULE."""
+    tzid, ok = master_tz_status(ics, uid)
+    if not ok:
+        raise ValueError(f"unresolvable timezone {tzid!r}")
+    root = _parse_tree(ics)
+    ev = _find_master(root, uid)
+    own = _own(ev)
+    props = [p for _i, _l, p in own]
+    rr = _first(props, "RRULE")
+    if rr is None or not rr[2].strip():
+        raise ValueError("event is not recurring")
+    ds = _first(props, "DTSTART")
+    if ds is None:
+        raise ValueError("event has no DTSTART")
+    vtz_map = _vtz_map(_components("\n".join(_flat(root)))[1])
+    dsval = ds[2].strip()
+    all_day = ds[1].get("VALUE", "").upper() == "DATE" or bool(re.fullmatch(r"\d{8}", dsval))
+
+    fmt = "%Y%m%dT%H%M%S"
+    start_dt, _ = _parse_dt(dsval, ds[1], vtz_map, UTC)
+    if all_day:
+        occ = occurrence.date() if isinstance(occurrence, datetime) else occurrence
+        line = f"EXDATE;VALUE=DATE:{occ.strftime('%Y%m%d')}"
+        match = lambda v: (v.date() if isinstance(v, datetime) else v) == occ  # noqa: E731
+    else:
+        if not isinstance(occurrence, datetime):
+            occurrence = datetime.combine(occurrence, start_dt.timetz().replace(tzinfo=None),
+                                          tzinfo=start_dt.tzinfo)
+        if dsval.upper().endswith("Z"):
+            line = f"EXDATE:{_utc_stamp(occurrence)}"
+            inst = occurrence.astimezone(UTC)
+        elif ds[1].get("TZID"):
+            zone = _strict_zone(ds[1]["TZID"], vtz_map)
+            local = occurrence.astimezone(zone) if occurrence.tzinfo else occurrence
+            line = f"EXDATE;TZID={ds[1]['TZID']}:{local.strftime(fmt)}"
+            inst = local.astimezone(UTC) if local.tzinfo else local.replace(tzinfo=UTC)
+        else:
+            naive = occurrence.replace(tzinfo=None)
+            line = f"EXDATE:{naive.strftime(fmt)}"
+            inst = naive.replace(tzinfo=UTC)
+        match = lambda v: isinstance(v, datetime) and v.astimezone(UTC) == inst  # noqa: E731
+
+    # drop the matching RECURRENCE-ID override(s)
+    want_uid = _text(props, "UID").strip()
+    for parent, other in list(_walk_vevents(root)):
+        if other is ev:
+            continue
+        op = [p for _i, _l, p in _own(other)]
+        rid = _first(op, "RECURRENCE-ID")
+        if rid is None or _text(op, "UID").strip() != want_uid:
+            continue
+        try:
+            val, _ = _parse_dt(rid[2], rid[1], vtz_map, UTC)
+        except ValueError:
+            continue
+        if match(val):
+            parent.children.remove(other)
+
+    rr_idx = next(i for i, _l, p in own if p[0] == "RRULE")
+    ev.children.insert(rr_idx + 1, line)
+    _bump(ev, dtstamp)
+    return _render(root)

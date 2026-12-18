@@ -133,3 +133,35 @@ async def test_missing_calendar_404(http):
     with pytest.raises(CalDAVError) as ei:
         await CalDAVClient(http, f"{BASE}test/{uuid.uuid4().hex}/", "test", "test").discover()
     assert ei.value.status == 404
+
+
+async def test_get_put_existing_delete_etags(http, cal_url):
+    c = client(http, cal_url)
+    cal = (await c.discover())[0]
+    uid = uuid.uuid4().hex
+    href = await c.put(cal, uid, ICS.format(uid=uid))
+
+    ics, etag1 = await c.get(href)
+    assert f"UID:{uid}" in ics
+    assert etag1
+
+    new = ICS.format(uid=uid).replace("Integration dentist", "Integration dentist v2")
+    etag2 = await c.put_existing(href, new, etag1)
+    assert etag2 and etag2 != etag1
+
+    with pytest.raises(CalDAVError) as ei:
+        await c.put_existing(href, new, etag1)  # stale
+    assert ei.value.status == 412
+
+    with pytest.raises(CalDAVError) as ei:
+        await c.delete(href, etag1)  # stale
+    assert ei.value.status == 412
+
+    ics2, etag3 = await c.get(href)
+    assert "v2" in ics2
+    await c.delete(href, etag3)
+    await c.delete(href, etag3)  # already gone: 404 counts as success
+
+    with pytest.raises(CalDAVError) as ei:
+        await c.get(href)
+    assert ei.value.status == 404

@@ -6,10 +6,12 @@ from datetime import date, datetime, timedelta
 from html import escape
 from typing import Optional
 
+from .ical import describe_rrule
 from .models import EventInstance, Proposal
 from .tz import get_tz
 
 FOOTER = "React 👍 to add, ❌ to cancel (or reply yes/no)."
+FOOTER_CONFIRM = "React 👍 to confirm, ❌ to cancel (or reply yes/no)."
 MAX_CONFLICTS = 5
 MAX_DESC_CARD = 300
 
@@ -74,18 +76,17 @@ def _range(start: datetime, end: datetime) -> str:
     return f"{_d(start)} {_t(start)} – {_d(end)} {_t(end)}"
 
 
-def _when(p: Proposal, cal_tz_name: str) -> str:
-    ev = p.event
-    if ev.all_day:
-        s = ev.start.date() if isinstance(ev.start, datetime) else ev.start
-        e = ev.end.date() if isinstance(ev.end, datetime) else ev.end
+def _when_parts(all_day: bool, start, end, tzid: Optional[str], cal_tz_name: str) -> str:
+    if all_day:
+        s = start.date() if isinstance(start, datetime) else start
+        e = end.date() if isinstance(end, datetime) else end
         last = e - timedelta(days=1)
         if last > s:
             return f"{_d(s)} – {_d(last)} (all day)"
         return f"{_d(s)} (all day)"
-    tzid = ev.tzid or cal_tz_name
+    tzid = tzid or cal_tz_name
     zone = get_tz(tzid)
-    s, e = ev.start, ev.end
+    s, e = start, end
     if zone is not None:
         s, e = s.astimezone(zone), e.astimezone(zone)
     text = f"{_range(s, e)} ({tzid})"
@@ -96,34 +97,160 @@ def _when(p: Proposal, cal_tz_name: str) -> str:
     return text
 
 
+def _when(p: Proposal, cal_tz_name: str) -> str:
+    ev = p.event
+    return _when_parts(ev.all_day, ev.start, ev.end, ev.tzid, cal_tz_name)
+
+
+def _when_before(b: EventInstance, cal_tz_name: str) -> str:
+    return _when_parts(b.all_day, b.start, b.end, None, cal_tz_name)
+
+
+def _reminder(minutes: int) -> str:
+    if minutes == 0:
+        return "at the start"
+    if minutes % 1440 == 0:
+        n, unit = minutes // 1440, "day"
+    elif minutes % 60 == 0:
+        n, unit = minutes // 60, "hour"
+    else:
+        return f"{minutes} min before"
+    return f"{n} {unit}{'s' if n != 1 else ''} before"
+
+
+def _cal_zone(cal_tz_name: str):
+    return get_tz(cal_tz_name)
+
+
+def _rrule_text(rrule: str, cal_tz_name: str) -> str:
+    return describe_rrule(rrule, _cal_zone(cal_tz_name))
+
+
+def _clip(text: str) -> str:
+    text = (text or "").strip()
+    if len(text) > MAX_DESC_CARD:
+        text = text[:MAX_DESC_CARD].rstrip() + f"… (+{len(text) - MAX_DESC_CARD} more chars)"
+    return text
+
+
 def _conflict_line(c: EventInstance) -> str:
     if c.all_day:
         return f"{c.summary} (all day {_d(c.start)})"
     return f"{c.summary} ({_d(c.start)} {_t(c.start)}–{_t(c.end)})"
 
 
-def _lines(p: Proposal, cal_tz_name: str) -> tuple[str, list[str], list[str]]:
-    """(title, detail lines, conflict lines)"""
-    lines = [_when(p, cal_tz_name)]
-    if p.event.location:
-        lines.append(f"📍 {p.event.location}")
-    desc = (p.event.description or "").strip()
-    if desc:
-        if len(desc) > MAX_DESC_CARD:
-            desc = desc[:MAX_DESC_CARD].rstrip() + "… (truncated)"
-        lines.append(f"📝 {desc}")
-    lines.append(f"Calendar: {p.calendar.name}")
+def _conflicts(p: Proposal) -> list[str]:
     conflicts = [_conflict_line(c) for c in p.conflicts[:MAX_CONFLICTS]]
     extra = len(p.conflicts) - MAX_CONFLICTS
     if extra > 0:
         conflicts.append(f"…and {extra} more")
-    return p.event.title, lines, conflicts
+    return conflicts
+
+
+def _lines(p: Proposal, cal_tz_name: str) -> tuple[str, str, list[str], list[str]]:
+    """(heading prefix, title, detail lines, conflict lines). Dispatches on p.action."""
+    if p.action == "update" and p.before is not None:
+        return _update_lines(p, cal_tz_name)
+    if p.action == "delete":
+        return _delete_lines(p, cal_tz_name)
+    lines = [_when(p, cal_tz_name)]
+    if p.event.rrule:
+        lines.append(f"🔁 {_rrule_text(p.event.rrule, cal_tz_name)}")
+    for m in p.event.reminders:
+        lines.append(f"⏰ {_reminder(m)}")
+    if p.event.location:
+        lines.append(f"📍 {p.event.location}")
+    desc = _clip(p.event.description)
+    if desc:
+        lines.append(f"📝 {desc}")
+    lines.append(f"Calendar: {p.calendar.name}")
+    return "📅 ", p.event.title, lines, _conflicts(p)
+
+
+def _tod(start: datetime, end: datetime) -> str:
+    """Time-of-day range of a series occurrence: 09:00–09:30 (+1d when the end is later)."""
+    text = f"{_t(start)}–{_t(end)}"
+    days = (end.date() - start.date()).days
+    return text + (f" (+{days}d)" if days > 0 else "")
+
+
+def series_change_text(p: Proposal, cal_tz_name: str) -> str:
+    """Time-of-day change of a recurring update, e.g. "09:00–09:30 → 09:30–10:15 America/Denver
+    (entire series, every week on Mon)"; "" when the time of day is unchanged."""
+    b, ev = p.before, p.event
+    if b is None or b.all_day or ev.all_day:
+        return ""
+    old, new = _tod(b.start, b.end), _tod(ev.start, ev.end)
+    if old == new:
+        return ""
+    tz = f" {ev.tzid}" if ev.tzid and ev.tzid != cal_tz_name else ""
+    return f"{old} → {new}{tz} ({_series_note(b, cal_tz_name)})"
+
+
+def _series_note(b: EventInstance, cal_tz_name: str) -> str:
+    rr = (b.rrule or "").strip()
+    return f"entire series, {_rrule_text(rr, cal_tz_name)}" if rr else "entire series"
+
+
+def _update_lines(p: Proposal, cal_tz_name: str) -> tuple[str, str, list[str], list[str]]:
+    b, ev, ch = p.before, p.event, p.changes
+    lines: list[str] = []
+    noted = False
+    if ch is not None and ch.title is not None and ch.title.strip() != b.summary:
+        lines.append(f"Title: {b.summary} → {ch.title.strip()}")
+    if b.recurring:
+        change = series_change_text(p, cal_tz_name)
+        if change:
+            lines.append(f"🕒 {change}")
+            noted = True
+    else:
+        old_when, new_when = _when_before(b, cal_tz_name), _when(p, cal_tz_name)
+        if old_when != new_when:
+            lines.append(f"🕒 {old_when} → {new_when}")
+    if ch is not None and ch.location is not None and ch.location != (b.location or ""):
+        lines.append(f"📍 {b.location or '(none)'} → {ch.location or '(none)'}")
+    if ch is not None and ch.description is not None and \
+            ch.description.strip() != (b.description or "").strip():
+        new_desc = ch.description.strip()  # shown in full (already capped by validation)
+        lines.append(f"📝 {_clip(b.description) or '(none)'} → {new_desc or '(none)'}")
+    if not lines:
+        lines.append("(no visible change)")
+    if b.recurring and not noted:
+        lines.append(f"({_series_note(b, cal_tz_name)})")
+    lines.append(f"Calendar: {p.calendar.name}")
+    return "✏️ Edit: ", b.summary, lines, _conflicts(p)
+
+
+def _delete_lines(p: Proposal, cal_tz_name: str) -> tuple[str, str, list[str], list[str]]:
+    b = p.before
+    title = b.summary if b is not None else p.event.title
+    lines = [_when_before(b, cal_tz_name) if b is not None else _when(p, cal_tz_name)]
+    recurring = bool(p.target and p.target.recurring) or bool(b and b.recurring)
+    if recurring:
+        if p.scope == "occurrence":
+            occ = p.target.occurrence if p.target and p.target.occurrence is not None \
+                else (b.start if b else p.event.start)
+            if b is not None and b.override:
+                occ = b.start  # an individually changed occurrence: show where it actually is
+            if isinstance(occ, datetime):
+                zone = _cal_zone(cal_tz_name)
+                if zone is not None and occ.tzinfo is not None:
+                    occ = occ.astimezone(zone)
+            lines.append(f"only {_d(occ)}")
+        else:
+            rr = (b.rrule if b else "") or ""
+            lines.append(f"entire series ({_rrule_text(rr, cal_tz_name)})" if rr
+                         else "entire series")
+    if b is not None and b.location:
+        lines.append(f"📍 {b.location}")
+    lines.append(f"Calendar: {p.calendar.name}")
+    return "🗑 Delete: ", title, lines, []
 
 
 def _render(p: Proposal, cal_tz_name: str, tail: str) -> tuple[str, str]:
-    title, lines, conflicts = _lines(p, cal_tz_name)
-    plain = [f"📅 {title}", *lines]
-    html = [f"📅 <b>{escape(title)}</b>", *(escape(x) for x in lines)]
+    head, title, lines, conflicts = _lines(p, cal_tz_name)
+    plain = [f"{head}{title}", *lines]
+    html = [f"{escape(head)}<b>{escape(title)}</b>", *(escape(x) for x in lines)]
     if conflicts:
         plain.append("⚠️ Conflicts with:")
         plain += [f"- {c}" for c in conflicts]
@@ -136,7 +263,7 @@ def _render(p: Proposal, cal_tz_name: str, tail: str) -> tuple[str, str]:
 
 
 def render_card(proposal: Proposal, cal_tz_name: str) -> tuple[str, str]:
-    return _render(proposal, cal_tz_name, FOOTER)
+    return _render(proposal, cal_tz_name, FOOTER if proposal.action == "create" else FOOTER_CONFIRM)
 
 
 def render_card_final(proposal: Proposal, status_line: str, cal_tz_name: str = "UTC") -> tuple[str, str]:

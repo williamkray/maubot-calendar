@@ -75,5 +75,18 @@ caldav:
 # timezone if it advertises one, otherwise UTC (with a warning in the log).
 timezone: ''
 
+# Daily agenda: post today's events (all calendars) to chosen rooms every morning.
+# This is plain code: no LLM is involved, so nothing is sent to the model provider.
+# Changes here take effect without restarting the plugin.
+daily_agenda:
+  enabled: false
+  # HH:MM in the calendar timezone. If the bot was down at that time and comes back
+  # more than 30 minutes later, that day's post is skipped.
+  time: "07:30"
+  # Room IDs the bot has joined, e.g. ['!abc123:example.org'].
+  rooms: []
+  # Post "Nothing scheduled." on empty days. false = stay quiet on empty days.
+  include_empty: true
+
 # Extra instructions appended to the built-in system prompt.
 system_prompt_extra: ''

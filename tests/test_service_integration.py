@@ -3,9 +3,9 @@ import aiohttp
 import pytest
 from datetime import date, datetime, timedelta
 
-from calendarbot.caldav import CalDAVClient
-from calendarbot.models import NewEvent
-from calendarbot.service import CalDAVCalendarService
+from calendarbot.caldav import CalDAVClient, CalDAVError
+from calendarbot.models import EventChanges, NewEvent, Proposal
+from calendarbot.service import CalDAVCalendarService, event_id
 from calendarbot.tz import get_tz
 
 from .test_caldav_integration import AUTH, http, cal_url  # noqa: F401  (fixtures)
@@ -46,3 +46,82 @@ async def test_create_and_find_roundtrip(http, cal_url):  # noqa: F811
     assert "BEGIN:VTIMEZONE" in raw and "TZID:Asia/Tokyo" in raw
     assert "DTSTART;TZID=Asia/Tokyo:20270309T100000" in raw
     assert "X-MAUBOT-CREATED-BY:@t:example.org" in raw
+
+
+async def _service(http, cal_url):
+    service = CalDAVCalendarService(CalDAVClient(http, cal_url, "test", "test"), "",
+                                    "America/Denver", None)
+    await service.refresh()
+    return service
+
+
+def _weekly(title="Standup"):
+    return NewEvent(title, datetime(2027, 3, 2, 15, 0, tzinfo=DEN), datetime(2027, 3, 2, 15, 30, tzinfo=DEN),
+                    tzid="America/Denver", rrule="FREQ=WEEKLY;BYDAY=TU;COUNT=4", reminders=[15])
+
+
+WINDOW = (datetime(2027, 3, 1, tzinfo=DEN), datetime(2027, 4, 1, tzinfo=DEN))
+
+
+async def _target(service, eid, scope="series", **kw):
+    ref, inst = service.resolve(eid)
+    snap, _ics, etag = await service.load_target(ref, inst)
+    return Proposal(event=NewEvent(snap.summary, snap.start, snap.end), calendar=service.default_calendar(),
+                    uid=ref.uid, target=ref, before=snap, etag=etag, scope=scope, **kw)
+
+
+async def test_recurring_edit_delete_lifecycle(http, cal_url):  # noqa: F811
+    service = await _service(http, cal_url)
+    cal = service.default_calendar()
+    href = await service.apply(Proposal(event=_weekly(), calendar=cal, uid="weekly-it@calendaragent"),
+                               "@t:example.org")
+    async with http.get(href, auth=AUTH) as r:
+        raw = await r.text()
+    assert "RRULE:FREQ=WEEKLY;BYDAY=TU;COUNT=4" in raw and "TRIGGER:-PT15M" in raw
+    assert "X-MAUBOT-CREATED-BY:@t:example.org" in raw
+
+    evs = await service.find_events(*WINDOW)
+    assert [e.start.date().isoformat() for e in evs] == ["2027-03-02", "2027-03-09", "2027-03-16", "2027-03-23"]
+    assert all(e.recurring and e.rrule.startswith("FREQ=WEEKLY") for e in evs)
+
+    # update: retitle and change the time of day 15:00 -> 16:00 from the 2nd occurrence
+    # (2027-03-09); the whole series changes, but its dates and past occurrences stay
+    days_before = [e.start.date() for e in evs]
+    occ = evs[1]
+    assert occ.start.date().isoformat() == "2027-03-09"
+    ch = EventChanges(title="Team sync", shift=timedelta(hours=1))
+    p = await _target(service, event_id(occ), action="update", changes=ch)
+    await service.apply(p, "@t:example.org")
+    evs = await service.find_events(*WINDOW)
+    assert [e.start.date() for e in evs] == days_before  # nothing lost, incl. past occurrences
+    assert len(evs) == 4 and {e.summary for e in evs} == {"Team sync"}
+    assert all(e.start.astimezone(DEN).hour == 16 and e.end.astimezone(DEN).minute == 30 for e in evs)
+    async with http.get(href, auth=AUTH) as r:
+        raw = await r.text()
+    assert "X-MAUBOT-CREATED-BY:@t:example.org" in raw and "TRIGGER:-PT15M" in raw
+
+    # delete one occurrence
+    victim = evs[1]
+    p = await _target(service, event_id(victim), scope="occurrence", action="delete")
+    await service.apply(p, "@t:example.org")
+    evs = await service.find_events(*WINDOW)
+    assert [e.start for e in evs if e.start == victim.start] == [] and len(evs) == 3
+
+    # delete the series
+    p = await _target(service, event_id(evs[0]), scope="series", action="delete")
+    await service.apply(p, "@t:example.org")
+    assert await service.find_events(*WINDOW) == []
+
+
+async def test_stale_etag_update_is_412(http, cal_url):  # noqa: F811
+    service = await _service(http, cal_url)
+    await service.apply(Proposal(event=_weekly("Stale"), calendar=service.default_calendar(),
+                                 uid="stale-it@calendaragent"), "@t:example.org")
+    evs = await service.find_events(*WINDOW)
+    stale = await _target(service, event_id(evs[0]), action="update", changes=EventChanges(title="A"))
+    fresh = await _target(service, event_id(evs[0]), action="update", changes=EventChanges(title="B"))
+    await service.apply(fresh, "@t:example.org")
+    with pytest.raises(CalDAVError) as ei:
+        await service.apply(stale, "@t:example.org")
+    assert ei.value.status == 412
+    assert {e.summary for e in await service.find_events(*WINDOW)} == {"B"}

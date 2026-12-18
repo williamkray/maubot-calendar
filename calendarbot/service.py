@@ -3,20 +3,32 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import hashlib
 import logging
 import uuid
-from datetime import datetime, time, timezone
+from collections import OrderedDict
+from datetime import datetime, time, timedelta, timezone
 from typing import Optional
 from urllib.parse import quote, unquote
 
 from . import ical
-from .caldav import CalDAVClient, CalDAVError, resolve_href
-from .models import Calendar, EventInstance, NewEvent
+from .caldav import CalDAVClient, CalDAVError, StaleEventError, resolve_href
+from .models import Calendar, EventInstance, EventRef, NewEvent, Proposal
 from .tz import UTC, get_tz, resolve_default_tz
 
 
 def new_uid() -> str:
     return uuid.uuid4().hex + "@calendaragent"
+
+
+REGISTRY_SIZE = 2000
+
+
+def event_id(inst: EventInstance) -> str:
+    """Deterministic short handle for an event instance (SPEC 10.1)."""
+    slot = inst.recurrence_id if inst.recurrence_id is not None else inst.start
+    raw = f"{inst.href or ''}|{slot.isoformat()}"
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:10]
 
 
 def calendar_slug(cal: Calendar) -> str:
@@ -37,6 +49,7 @@ class CalDAVCalendarService:
         self.tz = UTC
         self.tz_source: str = "fallback"
         self.ready = False
+        self._registry: "OrderedDict[str, tuple[EventRef, EventInstance]]" = OrderedDict()
 
     # ------------------------------------------------------------------ discovery
 
@@ -116,7 +129,80 @@ class CalDAVCalendarService:
             out = [e for e in out
                    if q in f"{e.summary}\n{e.location}\n{e.description}".lower()]
         out.sort(key=self._sort_key)
+        for e in out:
+            self._register(e)
         return out
+
+    # ------------------------------------------------------------------ event handles
+
+    def _register(self, inst: EventInstance) -> Optional[str]:
+        if not inst.href:
+            return None
+        eid = event_id(inst)
+        ref = EventRef(calendar=inst.calendar, href=inst.href, uid=inst.uid,
+                       occurrence=inst.recurrence_id if inst.recurrence_id is not None else inst.start,
+                       recurring=inst.recurring)
+        self._registry[eid] = (ref, inst)
+        self._registry.move_to_end(eid)
+        while len(self._registry) > REGISTRY_SIZE:
+            self._registry.popitem(last=False)
+        return eid
+
+    def event_id(self, inst: EventInstance) -> str:
+        return event_id(inst)
+
+    def resolve(self, eid: str) -> Optional[tuple[EventRef, EventInstance]]:
+        found = self._registry.get(eid)
+        if found is not None:
+            self._registry.move_to_end(eid)
+        return found
+
+    @staticmethod
+    def _same_slot(a, b) -> bool:
+        if isinstance(a, datetime) and isinstance(b, datetime):
+            return a == b
+        if isinstance(a, datetime) or isinstance(b, datetime):
+            return False
+        return a == b
+
+    def _as_aware(self, v) -> datetime:
+        if isinstance(v, datetime):
+            return v if v.tzinfo else v.replace(tzinfo=self.tz)
+        return datetime.combine(v, time(0), tzinfo=self.tz)
+
+    async def load_target(self, ref: EventRef, instance: Optional[EventInstance] = None
+                          ) -> tuple[EventInstance, str, Optional[str]]:
+        """GET the resource; returns (snapshot, ics, etag). The snapshot is ALWAYS parsed from
+        the freshly fetched resource (the instance filling ref.occurrence). If `instance` (what
+        the user saw) differs from it in summary/start/end, raise StaleEventError."""
+        ics, etag = await self.client.get(ref.href)
+        occ = ref.occurrence
+        points = [self._as_aware(v) for v in (occ, instance.start if instance else None)
+                  if v is not None]
+        if points:
+            ws, we = min(points) - timedelta(days=1), max(points) + timedelta(days=2)
+        else:
+            ws = datetime(1970, 1, 1, tzinfo=self.tz)
+            we = datetime(2100, 1, 1, tzinfo=self.tz)
+        loop = asyncio.get_running_loop()
+        found = await loop.run_in_executor(None, functools.partial(
+            ical.parse_events, ics, self.tz, ws, we, ref.href, ref.calendar))
+        found = [e for e in found if e.uid == ref.uid]
+        if not found:
+            raise CalDAVError("event no longer found on the server", 404)
+        if occ is not None:
+            found = [e for e in found
+                     if self._same_slot(e.recurrence_id if e.recurrence_id is not None
+                                        else e.start, occ)]
+            if not found:
+                raise StaleEventError("that occurrence no longer exists as it was shown", 409)
+        fresh = found[0]
+        if instance is not None and (
+                fresh.summary != instance.summary
+                or not self._same_slot(fresh.start, instance.start)
+                or not self._same_slot(fresh.end, instance.end)):
+            raise StaleEventError("the event changed since it was listed", 409)
+        return fresh, ics, etag
 
     # ------------------------------------------------------------------ writing
 
@@ -145,3 +231,56 @@ class CalDAVCalendarService:
                     continue
                 raise
         raise CalDAVError("unreachable")  # pragma: no cover
+
+    async def apply(self, proposal: Proposal, confirmed_by: str) -> str:
+        """Write a confirmed proposal (SPEC 10.3). Returns the href (create/update) or "".
+        An ETag mismatch, or a 412 from the server, raises CalDAVError(status=412)."""
+        now = datetime.now(timezone.utc)
+        if proposal.action == "create":
+            proposal.event.created_by = str(confirmed_by)
+            return await self.create(proposal.event, proposal.calendar, uid=proposal.uid or None)
+        target = proposal.target
+        if target is None:
+            raise CalDAVError("proposal has no target")
+        if proposal.action == "delete" and not (target.recurring and proposal.scope == "occurrence"):
+            if self._weak(proposal.etag):
+                ics, etag = await self.client.get(target.href)
+                self._check_unchanged(proposal, ics, etag)
+            await self.client.delete(target.href, proposal.etag)
+            return ""
+        ics, etag = await self.client.get(target.href)
+        self._check_unchanged(proposal, ics, etag)
+        try:
+            if proposal.action == "update":
+                if proposal.changes is None:
+                    raise CalDAVError("update proposal has no changes")
+                new_ics = ical.update_event(ics, target.uid, proposal.changes, now)
+            elif proposal.action == "delete":
+                new_ics = ical.add_exdate(ics, target.uid, target.occurrence, now)
+            else:
+                raise CalDAVError(f"unknown proposal action {proposal.action!r}")
+        except ValueError as e:
+            raise CalDAVError(f"could not edit the event: {e}") from e
+        await self.client.put_existing(target.href, new_ics, proposal.etag)
+        return target.href
+
+    @staticmethod
+    def _weak(etag: Optional[str]) -> bool:
+        return not etag or etag.strip().startswith(("W/", "w/"))
+
+    def _check_unchanged(self, proposal: Proposal, ics: str, etag: Optional[str]) -> None:
+        """The resource must still be what was proposed against (CalDAVError 412 otherwise).
+        A strong proposal ETag is compared as-is; with a weak/missing one, compare the ETag
+        strings if both exist, else the sha256 of the body captured at proposal time."""
+        err = CalDAVError("CalDAV precondition failed (412): the event changed on the "
+                          "server since it was proposed", 412)
+        if not self._weak(proposal.etag):
+            if etag != proposal.etag:
+                raise err
+            return
+        if proposal.etag is not None and etag is not None:
+            if etag != proposal.etag:
+                raise err
+            return
+        if proposal.ics_hash is not None and ical.ics_digest(ics) != proposal.ics_hash:
+            raise err

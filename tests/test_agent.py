@@ -3,15 +3,31 @@ from datetime import date, datetime, timedelta
 
 import pytest
 
+from calendarbot import ical
 from calendarbot.agent import TOOLS, Agent, build_system_prompt
+from calendarbot.caldav import StaleEventError
 from calendarbot.llm import AssistantTurn, Backend, LLMError, ToolCall
-from calendarbot.models import Calendar, EventInstance
+from calendarbot.models import Calendar, EventChanges, EventInstance, EventRef
+from calendarbot.service import event_id
 from calendarbot.tz import get_tz
 
 DEN = get_tz("America/Denver")
 NOW = datetime(2026, 12, 17, 16, 15, tzinfo=DEN)
 PERSONAL = Calendar("https://x/p/", "Personal")
 WORK = Calendar("https://x/w/", "Work")
+
+
+def make_ics(inst, extra=()):
+    def dt(name, v):
+        if inst.all_day:
+            return f"{name};VALUE=DATE:{v.strftime('%Y%m%d')}"
+        return f"{name};TZID=America/Denver:{v.strftime('%Y%m%dT%H%M%S')}"
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "BEGIN:VEVENT", f"UID:{inst.uid}",
+             dt("DTSTART", inst.start), dt("DTEND", inst.end), f"SUMMARY:{inst.summary}"]
+    if inst.rrule:
+        lines.append(f"RRULE:{inst.rrule}")
+    lines += list(extra) + ["END:VEVENT", "END:VCALENDAR"]
+    return "\r\n".join(lines) + "\r\n"
 
 
 class FakeService:
@@ -21,6 +37,24 @@ class FakeService:
         self.events = events or []
         self.fail_find = fail_find
         self.find_calls = []
+        self.registry = {}
+        self.etag = '"e1"'
+        self.load_calls = []
+        self.ics = {}           # uid -> full ics override
+        self.extra = {}         # uid -> extra VEVENT lines (e.g. ATTENDEE)
+        self.stale = False
+
+    def event_id(self, inst):
+        return event_id(inst)
+
+    def resolve(self, eid):
+        return self.registry.get(eid)
+
+    async def load_target(self, ref, instance=None):
+        self.load_calls.append(ref)
+        if self.stale:
+            raise StaleEventError("changed", 409)
+        return instance, self.ics.get(ref.uid) or make_ics(instance, self.extra.get(ref.uid, [])), self.etag
 
     def calendars(self):
         return [PERSONAL, WORK]
@@ -37,6 +71,11 @@ class FakeService:
         self.find_calls.append((start, end, query, calendar))
         if self.fail_find:
             raise RuntimeError("caldav down")
+        for e in self.events:
+            if e.href:
+                self.registry[event_id(e)] = (
+                    EventRef(e.calendar or "Personal", e.href, e.uid,
+                             e.recurrence_id or e.start, e.recurring), e)
         return self.events
 
 
@@ -97,7 +136,8 @@ def test_system_prompt():
 
 
 def test_tool_schema_names():
-    assert [t["function"]["name"] for t in TOOLS] == ["list_calendars", "find_events", "propose_event"]
+    assert [t["function"]["name"] for t in TOOLS] == [
+        "list_calendars", "find_events", "propose_event", "propose_update", "propose_delete"]
 
 
 async def test_dentist():
@@ -324,3 +364,369 @@ async def test_timezone_canonicalised_and_validated():
 def test_system_prompt_untrusted_rules():
     p = build_system_prompt("Calendar Agent", NOW, FakeService())
     assert "untrusted" in p and "URLs" in p and "LAST day" in p
+
+
+# ------------------------------------------------------------------ v0.2
+
+def dentist(**kw):
+    d = dict(uid="d1", summary="Dentist", start=datetime(2026, 12, 22, 15, tzinfo=DEN),
+             end=datetime(2026, 12, 22, 16, tzinfo=DEN), href="https://x/p/d1.ics",
+             calendar="Personal", location="Main St")
+    d.update(kw)
+    return EventInstance(**d)
+
+
+def standup():
+    return dentist(uid="s1", summary="Standup", href="https://x/p/s1.ics", recurring=True,
+                   start=datetime(2026, 12, 22, 9, tzinfo=DEN), end=datetime(2026, 12, 22, 9, 15, tzinfo=DEN),
+                   rrule="FREQ=WEEKLY;BYDAY=TU", location="")
+
+
+async def found(svc, *events):
+    svc.events = list(events)
+    out, be, rec, _ = await run([call_turn(("find_events", {"start": "2026-12-22", "end": "2026-12-22"})),
+                                 text_turn("ok")], svc)
+    return tool_results(be)[0]["events"]
+
+
+async def run_with(svc, calls):
+    be = ScriptedBackend([call_turn(*calls), text_turn("done")])
+    rec = Recorder()
+    await Agent(be, svc, None).run("SYS", [{"role": "user", "content": "hi"}], "@w:x", rec)
+    return tool_results(be), rec
+
+
+async def test_find_events_has_id_and_recurrence():
+    svc = FakeService()
+    evs = await found(svc, dentist(), standup())
+    assert len(evs[0]["id"]) == 10 and "recurrence" not in evs[0]
+    assert evs[1]["recurring"] and evs[1]["recurrence"].startswith("weekly")
+
+
+async def test_propose_event_recurrence_and_reminders():
+    args = {"title": "Standup", "start": "2026-12-22T09:00:00", "duration_minutes": 15,
+            "recurrence": {"freq": "weekly", "by_weekday": ["TU"], "count": 4},
+            "reminders_minutes": [10, 30, 10]}
+    res, rec = await run_with(FakeService(), [("propose_event", args)])
+    assert res[0]["status"] == "proposal_shown"
+    ev = rec.proposals[0].event
+    assert ev.rrule == "FREQ=WEEKLY;BYDAY=TU;COUNT=4" and ev.reminders == [10, 30]
+    assert rec.proposals[0].action == "create" and rec.proposals[0].uid
+
+
+@pytest.mark.parametrize("extra", [
+    {"recurrence": {"freq": "hourly"}},
+    {"recurrence": {"freq": "weekly", "count": 3, "until": "2027-01-01"}},
+    {"reminders_minutes": [1, 2, 3, 4]},
+    {"reminders_minutes": [-5]},
+    {"reminders_minutes": [40321]},
+    {"reminders_minutes": ["x"]},
+])
+async def test_propose_event_invalid_recurrence_reminders(extra):
+    args = {"title": "X", "start": "2026-12-22T09:00:00", **extra}
+    res, rec = await run_with(FakeService(), [("propose_event", args)])
+    assert "error" in res[0] and not rec.proposals
+
+
+async def test_propose_update_time_change():
+    svc = FakeService()
+    evs = await found(svc, dentist())
+    args = {"event_id": evs[0]["id"], "start": "2026-12-22T16:00:00"}
+    res, rec = await run_with(svc, [("propose_update", args)])
+    assert res[0]["status"] == "proposal_shown" and "16:00" in res[0]["shown_on_card"]
+    p = rec.proposals[0]
+    assert p.action == "update" and p.uid == "d1" and p.etag == '"e1"' and p.scope == "series"
+    assert p.target.href == "https://x/p/d1.ics" and p.before.summary == "Dentist"
+    assert p.changes.start == datetime(2026, 12, 22, 16, tzinfo=DEN) and p.changes.end is None
+    assert p.event.start == datetime(2026, 12, 22, 16, tzinfo=DEN)
+    assert p.event.end == datetime(2026, 12, 22, 17, tzinfo=DEN) and p.event.title == "Dentist"
+
+
+async def test_propose_update_text_fields_and_clear():
+    svc = FakeService()
+    evs = await found(svc, dentist())
+    args = {"event_id": evs[0]["id"], "title": "  Orthodontist ", "location": ""}
+    res, rec = await run_with(svc, [("propose_update", args)])
+    p = rec.proposals[0]
+    assert p.changes.title == "Orthodontist" and p.changes.location == "" and p.changes.start is None
+    assert p.event.title == "Orthodontist" and p.event.location == ""
+
+
+async def test_propose_update_all_day_inclusive_end_and_tz():
+    svc = FakeService()
+    evs = await found(svc, dentist())
+    args = {"event_id": evs[0]["id"], "all_day": True, "start": "2026-12-23", "end": "2026-12-24"}
+    res, rec = await run_with(svc, [("propose_update", args)])
+    p = rec.proposals[0]
+    assert p.changes.all_day is True and p.changes.start == date(2026, 12, 23)
+    assert p.changes.end == date(2026, 12, 25) and p.event.all_day and p.event.tzid is None
+    # timezone canonicalisation + relabel
+    args = {"event_id": evs[0]["id"], "timezone": "asia/tokyo"}
+    res, rec = await run_with(svc, [("propose_update", args)])
+    p = rec.proposals[0]
+    assert p.changes.tzid == "Asia/Tokyo" and p.event.tzid == "Asia/Tokyo"
+    assert p.event.start.replace(tzinfo=None) == datetime(2026, 12, 22, 15)
+
+
+@pytest.mark.parametrize("extra", [
+    {}, {"title": ""}, {"title": "x" * 201}, {"location": "x" * 201}, {"description": "x" * 2001},
+    {"timezone": "Mars/Base"}, {"start": "garbage"}, {"duration_minutes": -1},
+    {"start": "2026-12-22T16:00:00", "end": "2026-12-22T15:00:00"},
+    {"start": "2026-12-22", "all_day": False},  # date only for an explicitly timed event
+])
+async def test_propose_update_validation(extra):
+    svc = FakeService()
+    evs = await found(svc, dentist())
+    res, rec = await run_with(svc, [("propose_update", {"event_id": evs[0]["id"], **extra})])
+    assert "error" in res[0] and not rec.proposals
+
+
+async def test_unknown_id():
+    for tool in ("propose_update", "propose_delete"):
+        res, rec = await run_with(FakeService(), [(tool, {"event_id": "nope", "title": "x"})])
+        assert res[0] == {"error": "unknown event id; search again with find_events"}
+        assert not rec.proposals
+
+
+async def test_propose_delete_simple_and_scope():
+    svc = FakeService()
+    evs = await found(svc, dentist(), standup())
+    res, rec = await run_with(svc, [("propose_delete", {"event_id": evs[0]["id"]})])
+    p = rec.proposals[0]
+    assert p.action == "delete" and p.scope == "series" and p.etag == '"e1"' and p.uid == "d1"
+    assert "shown_on_card" in res[0]
+    # recurring: scope is required
+    res, rec = await run_with(svc, [("propose_delete", {"event_id": evs[1]["id"]})])
+    assert "occurrence" in res[0]["error"] and "series" in res[0]["error"] and not rec.proposals
+    res, rec = await run_with(svc, [("propose_delete", {"event_id": evs[1]["id"], "scope": "bogus"})])
+    assert "error" in res[0] and not rec.proposals
+    res, rec = await run_with(svc, [("propose_delete", {"event_id": evs[1]["id"], "scope": "occurrence"})])
+    p = rec.proposals[0]
+    assert p.scope == "occurrence" and p.target.occurrence == standup().start and p.target.recurring
+
+
+async def test_proposal_cap_spans_all_tools():
+    svc = FakeService()
+    evs = await found(svc, dentist())
+    eid = evs[0]["id"]
+    calls = [("propose_event", {"title": "A", "start": "2026-12-22T09:00:00"}),
+             ("propose_update", {"event_id": eid, "title": "B"}),
+             ("propose_delete", {"event_id": eid}),
+             ("propose_event", {"title": "D", "start": "2026-12-23T09:00:00"})]
+    res, rec = await run_with(svc, calls)
+    assert [r.get("status") for r in res[:3]] == ["proposal_shown"] * 3
+    assert res[3] == {"error": "proposal limit reached for this message"}
+    assert [p.action for p in rec.proposals] == ["create", "update", "delete"]
+    # creates get a fresh uid, update/delete keep the target's
+    assert rec.proposals[0].uid.endswith("@calendaragent") and rec.proposals[1].uid == "d1"
+
+
+def test_system_prompt_mentions_edit_flow():
+    p = build_system_prompt("Calendar Agent", NOW, FakeService())
+    assert "propose_update" in p and "propose_delete" in p and "whole series" in p
+
+
+# ------------------------------------------------------------------ data-safety rules (D1-D8)
+
+SERIES_ICS = "\r\n".join([
+    "BEGIN:VCALENDAR", "VERSION:2.0",
+    "BEGIN:VEVENT", "UID:w1", "DTSTART;TZID=America/Denver:20250106T090000",
+    "DTEND;TZID=America/Denver:20250106T093000", "RRULE:FREQ=WEEKLY;BYDAY=MO",
+    "EXDATE;TZID=America/Denver:20250303T090000", "SUMMARY:Weekly", "END:VEVENT",
+    "BEGIN:VEVENT", "UID:w1", "RECURRENCE-ID;TZID=America/Denver:20250310T090000",
+    "DTSTART;TZID=America/Denver:20250310T110000", "DTEND;TZID=America/Denver:20250310T113000",
+    "SUMMARY:Weekly moved", "END:VEVENT", "END:VCALENDAR", ""])
+
+
+def weekly(**kw):
+    d = dict(uid="w1", summary="Weekly", href="https://x/p/w1.ics", recurring=True,
+             start=datetime(2026, 12, 21, 9, tzinfo=DEN), end=datetime(2026, 12, 21, 9, 30, tzinfo=DEN),
+             rrule="FREQ=WEEKLY;BYDAY=MO", location="")
+    d.update(kw)
+    return dentist(**d)
+
+
+async def update_series(svc, ev, args):
+    evs = await found(svc, ev)
+    svc.ics["w1"] = SERIES_ICS
+    return await run_with(svc, [("propose_update", {"event_id": evs[0]["id"], **args})])
+
+
+async def test_series_update_is_time_of_day_only_and_card_shows_it():
+    svc = FakeService()
+    res, rec = await update_series(svc, weekly(), {"start": "2026-12-21T09:30:00",
+                                                   "end": "2026-12-21T10:15:00"})
+    assert res[0]["status"] == "proposal_shown", res
+    p = rec.proposals[0]
+    assert p.changes.start is None and p.changes.end is None
+    assert p.changes.shift == timedelta(minutes=30) and p.changes.duration == timedelta(minutes=45)
+    assert res[0]["shown_on_card"].startswith("09:00–09:30 → 09:30–10:15")
+    assert "entire series" in res[0]["shown_on_card"] and p.ics_hash
+    # end to end through ical: history preserved, exclusions shifted, count unchanged
+    out = ical.update_event(SERIES_ICS, "w1", p.changes, datetime(2026, 12, 17))
+    ls = ical._unfold(out)
+    assert "DTSTART;TZID=America/Denver:20250106T093000" in ls
+    assert "EXDATE;TZID=America/Denver:20250303T093000" in ls
+    assert "RECURRENCE-ID;TZID=America/Denver:20250310T093000" in ls
+    w = (datetime(2024, 12, 1, tzinfo=DEN), datetime(2027, 6, 1, tzinfo=DEN))
+    assert len(ical.parse_events(out, DEN, *w)) == len(ical.parse_events(SERIES_ICS, DEN, *w))
+
+
+async def test_series_update_duration_only():
+    res, rec = await update_series(FakeService(), weekly(), {"duration_minutes": 45})
+    p = rec.proposals[0]
+    assert p.changes.shift is None and p.changes.duration == timedelta(minutes=45)
+
+
+async def test_series_update_different_day_refused():
+    res, rec = await update_series(FakeService(), weekly(), {"start": "2026-12-22T09:00:00"})
+    assert res[0] == {"error": "Moving a recurring series to a different day isn't supported; "
+                               "I can change the time of day, duration, title, location or "
+                               "notes for the whole series, or delete it."}
+    assert not rec.proposals
+
+
+async def test_series_update_tz_change_and_all_day_refused():
+    for args in ({"timezone": "Europe/Berlin"}, {"all_day": True},
+                 {"start": "2026-12-21", "all_day": True}):
+        res, rec = await update_series(FakeService(), weekly(), {**args})
+        assert "error" in res[0] and not rec.proposals, args
+    # same zone as the event is fine
+    res, rec = await update_series(FakeService(), weekly(),
+                                   {"timezone": "America/Denver", "start": "2026-12-21T10:00:00"})
+    assert res[0]["status"] == "proposal_shown"
+
+
+async def test_all_day_series_dates_refused_but_title_ok():
+    svc = FakeService()
+    ad = weekly(all_day=True, start=date(2026, 12, 21), end=date(2026, 12, 22))
+    res, rec = await update_series(svc, ad, {"start": "2026-12-21", "end": "2026-12-22"})
+    assert "error" in res[0] and not rec.proposals
+    svc = FakeService()
+    evs = await found(svc, ad)
+    res, rec = await run_with(svc, [("propose_update", {"event_id": evs[0]["id"], "title": "New"})])
+    assert res[0]["status"] == "proposal_shown"
+    assert rec.proposals[0].changes.shift is None and rec.proposals[0].changes.start is None
+
+
+MSK_ICS = "\r\n".join([
+    "BEGIN:VCALENDAR", "VERSION:2.0", "BEGIN:VEVENT", "UID:d1",
+    "DTSTART;TZID=Mountain Standard Time:20261222T150000",
+    "DTEND;TZID=Mountain Standard Time:20261222T160000", "SUMMARY:Dentist", "END:VEVENT",
+    "END:VCALENDAR", ""])
+TZ_MSG = ("This event uses a timezone I can't interpret ('Mountain Standard Time'), so I won't "
+          "edit it; please change it in your calendar app.")
+
+
+async def test_unresolvable_tzid_refuses_update_and_occurrence_delete_but_not_series_delete():
+    svc = FakeService()
+    evs = await found(svc, dentist())
+    svc.ics["d1"] = MSK_ICS
+    res, rec = await run_with(svc, [("propose_update", {"event_id": evs[0]["id"], "title": "x"})])
+    assert res[0] == {"error": TZ_MSG} and not rec.proposals
+    svc = FakeService()
+    evs = await found(svc, weekly())
+    svc.ics["w1"] = MSK_ICS.replace("UID:d1", "UID:w1")
+    res, rec = await run_with(svc, [("propose_delete", {"event_id": evs[0]["id"],
+                                                        "scope": "occurrence"})])
+    assert res[0] == {"error": TZ_MSG} and not rec.proposals
+    res, rec = await run_with(svc, [("propose_delete", {"event_id": evs[0]["id"],
+                                                        "scope": "series"})])
+    assert res[0]["status"] == "proposal_shown"
+
+
+ATT_MSG = ("This is a meeting with attendees; edit or cancel it in your calendar app so "
+           "invitations are handled.")
+
+
+async def test_meetings_with_attendees_refused():
+    svc = FakeService()
+    evs = await found(svc, dentist())
+    svc.extra["d1"] = ["ATTENDEE;CN=Bob:mailto:bob@example.com"]
+    for tool, args in (("propose_update", {"title": "x"}), ("propose_delete", {})):
+        res, rec = await run_with(svc, [(tool, {"event_id": evs[0]["id"], **args})])
+        assert res[0] == {"error": ATT_MSG} and not rec.proposals
+
+
+async def test_override_instance_update_refused_delete_uses_recurrence_id():
+    svc = FakeService()
+    ov = weekly(start=datetime(2026, 12, 23, 11, tzinfo=DEN), end=datetime(2026, 12, 23, 11, 30, tzinfo=DEN),
+                recurrence_id=datetime(2026, 12, 21, 9, tzinfo=DEN), override=True)
+    evs = await found(svc, ov)
+    res, rec = await run_with(svc, [("propose_update", {"event_id": evs[0]["id"], "title": "x"})])
+    assert res[0]["error"].startswith("That occurrence was individually changed") and not rec.proposals
+    res, rec = await run_with(svc, [("propose_delete", {"event_id": evs[0]["id"],
+                                                        "scope": "occurrence"})])
+    assert res[0]["status"] == "proposal_shown"
+    assert rec.proposals[0].target.occurrence == datetime(2026, 12, 21, 9, tzinfo=DEN)
+
+
+async def test_stale_snapshot_is_a_tool_error():
+    svc = FakeService()
+    evs = await found(svc, dentist())
+    svc.stale = True
+    for tool in ("propose_update", "propose_delete"):
+        res, rec = await run_with(svc, [(tool, {"event_id": evs[0]["id"], "title": "x"})])
+        assert res[0]["error"].startswith("That event changed since I last looked")
+        assert "find_events" in res[0]["error"] and not rec.proposals
+
+
+async def test_failed_proposals_do_not_use_the_cap():
+    svc = FakeService()
+    evs = await found(svc, dentist())
+    bad = ("propose_update", {"event_id": evs[0]["id"]})  # no changes: error
+    good = ("propose_event", {"title": "A", "start": "2026-12-22T09:00:00"})
+    res, rec = await run_with(svc, [bad, bad, bad, good, good, good])
+    assert [r.get("status") for r in res[3:]] == ["proposal_shown"] * 3 and len(rec.proposals) == 3
+
+
+def test_system_prompt_forbids_card_imitation():
+    p = build_system_prompt("Calendar Agent", NOW, FakeService())
+    assert "ONE short sentence pointing to the card above" in p
+    assert "never ask the user to react to your own message" in p
+
+
+async def test_series_update_refused_for_floating_series_with_zoned_exdate():
+    svc = FakeService()
+    evs = await found(svc, weekly())
+    svc.ics["w1"] = "\r\n".join([
+        "BEGIN:VCALENDAR", "VERSION:2.0", "BEGIN:VEVENT", "UID:w1", "DTSTART:20250106T090000",
+        "DTEND:20250106T093000", "RRULE:FREQ=WEEKLY;BYDAY=MO", "EXDATE:20261228T160000Z",
+        "SUMMARY:Weekly", "END:VEVENT", "END:VCALENDAR", ""])
+    res, rec = await run_with(svc, [("propose_update", {"event_id": evs[0]["id"],
+                                                        "start": "2026-12-21T10:00:00"})])
+    assert "error" in res[0] and "floating-time series" in res[0]["error"] and not rec.proposals
+
+
+def _tz_ics(tzid, vtz=()):
+    return "\r\n".join([
+        "BEGIN:VCALENDAR", "VERSION:2.0", *vtz, "BEGIN:VEVENT", "UID:w1",
+        f"DTSTART;TZID={tzid}:20250106T090000", f"DTEND;TZID={tzid}:20250106T093000",
+        "RRULE:FREQ=WEEKLY;BYDAY=MO", "SUMMARY:Weekly", "END:VEVENT", "END:VCALENDAR", ""])
+
+
+@pytest.mark.parametrize("ics", [
+    _tz_ics("/citadel.org/20250101_1/America/Denver"),
+    _tz_ics("Custom Mountain", ["BEGIN:VTIMEZONE", "TZID:Custom Mountain",
+                                "X-LIC-LOCATION:America/Denver", "END:VTIMEZONE"]),
+])
+async def test_series_card_zone_label_resolved_from_tzid_or_x_lic_location(ics):
+    assert ical.master_zone_name(ics, "w1") == "America/Denver"
+    svc = FakeService()
+    svc.tz_name = "Europe/Berlin"  # the fallback must NOT be used
+    evs = await found(svc, weekly())
+    svc.ics["w1"] = ics
+    res, rec = await run_with(svc, [("propose_update", {"event_id": evs[0]["id"],
+                                                        "start": "2026-12-21T10:00:00"})])
+    assert res[0]["status"] == "proposal_shown", res
+    assert rec.proposals[0].event.tzid == "America/Denver"
+
+
+async def test_find_events_marks_modified_overrides_and_prompt_hint():
+    svc = FakeService()
+    evs = await found(svc, weekly(override=True))
+    assert evs[0]["modified"] is True
+    evs = await found(FakeService(), weekly())
+    assert "modified" not in evs[0]
+    p = build_system_prompt("Calendar Agent", NOW, FakeService())
+    assert "not modified" in p

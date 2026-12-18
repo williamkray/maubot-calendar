@@ -2,8 +2,8 @@
 
 A [maubot](https://github.com/maubot/maubot) plugin (`org.jobmachine.calendaragent`) that puts
 an LLM-powered calendar assistant in a Matrix room. It talks to your CalDAV server, answers
-questions about your schedule, and proposes new events. **Nothing is written to the calendar
-until an authorized user confirms it.**
+questions about your schedule, and proposes new, changed or deleted events. **Nothing is
+written to the calendar until an authorized user confirms it.**
 
 ## What it does
 
@@ -26,10 +26,77 @@ bot:    Tomorrow (Fri 2026-12-18) you have Standup at 09:30 and Pottery at 18:00
 - Understands per-event timezones ("flight lands 14:00 Tokyo time") and all-day events.
 - The proposal card shows the weekday next to the date, the timezone, and any conflicts.
 - Confirm with 👍 (also ✅ ✔ 👌) or reply `yes`; cancel with ❌ (also 👎 🚫) or reply `no`.
-- v1 does not edit/delete events, create recurring events, or handle attendees. See `SPEC.md`.
+- Edits, deletes, recurring events and reminders (below), plus an optional daily agenda post.
+- Attendees/invitations are not handled. See `SPEC.md`.
 
 The bot responds when mentioned by name, in DMs, in threads it started or that started with a
 message addressed to it, and to replies to its own messages.
+
+## Editing, deleting, recurring events and reminders
+
+Every change goes through the same confirmation card (👍 / ❌ / `yes` / `no`).
+
+**Edit or delete** an existing event by describing it; the bot looks it up first.
+
+```
+alice:  move my dentist appointment to 4pm
+bot:    ✏️ Edit: Dentist
+        🕒 Tue 2026-12-22 15:00–16:00 (America/Denver) → Tue 2026-12-22 16:00–17:00 (America/Denver)
+        React 👍 to confirm, ❌ to cancel (or reply yes/no).
+
+alice:  cancel the dentist on Tuesday
+bot:    🗑 Delete: Dentist ...
+```
+
+- Phrases that work: "rename the standup to Team sync", "change the location of Friday's lunch
+  to Luigi's", "make the offsite an all-day event", "move my 3pm to Tokyo time".
+- **Recurring events:** edits apply to the **entire series** (the card says so). When deleting,
+  the bot asks whether you mean one occurrence or the whole series, e.g. "cancel next week's
+  standup only" deletes just that occurrence (it is excluded; the rest of the series is kept).
+  For a recurring event you can change the time of day, duration, title, location and notes
+  for the whole series (the series keeps its start date, so past occurrences stay put and
+  excluded or individually changed occurrences move with the new time).
+- **What the bot refuses to edit** (it tells you and leaves the event alone; do these in your
+  calendar app):
+  - moving a recurring series to a different day, changing its timezone, switching it between
+    all-day and timed, or changing the dates of an all-day series (deleting it is fine);
+  - an occurrence that was individually changed in your calendar (you can still delete that
+    occurrence);
+  - meetings with attendees (editing or deleting them could send invitations or cancellations);
+  - events whose timezone it can't interpret (for example a Windows-style name such as
+    "Mountain Standard Time"); deleting the whole series is still allowed.
+  - an event that changed since the bot last looked it up (it searches again).
+- If the event changed on the server between the proposal and your confirmation, the card says
+  "This event changed since I proposed this; ask me again." and nothing is written.
+
+**Recurring and reminders when creating:**
+
+```
+alice:  standup every Tuesday and Thursday at 9:30 for 15 minutes until the end of March
+alice:  rent due on the 1st of every month, all day, remind me 1 day before
+alice:  dentist Tuesday 3pm, remind me 30 minutes and 1 hour before
+```
+
+Supported repeats: daily, weekly (on given weekdays), monthly (on given days of the month) and
+yearly, with an interval ("every 2 weeks") and either a count or an end date. Up to 3 reminders
+per event (0 minutes to 4 weeks before); they are written as display alarms (VALARM).
+
+## Daily agenda
+
+The bot can post each morning's events (all calendars) as a notice to chosen rooms:
+
+```yaml
+daily_agenda:
+  enabled: true
+  time: "07:30"                       # in the calendar timezone
+  rooms: ['!abc123:example.org']      # rooms the bot has joined
+  include_empty: true                 # also post "Nothing scheduled."
+```
+
+It is plain code and **never sends anything to the LLM provider**. It is posted once per day per
+room, only within 30 minutes after `time` (a bot that was down longer skips that day), and never
+pings anyone. Config changes apply without a restart. `!cal agenda [today|tomorrow]` posts the
+same agenda on demand in the current room.
 
 ## Install
 
@@ -101,13 +168,15 @@ If the endpoint rejects tools, the bot says so in the room.
 - `!cal calendars`: calendars with timezones, the default, and the resolved timezone and its source
 - `!cal refresh`: re-run discovery
 - `!cal pending`: open proposals in this room, with age
+- `!cal agenda [today|tomorrow]`: post the agenda for today (default) or tomorrow here
 
 Commands require the same authorization as chatting.
 
 ## Privacy and security
 
 - **Privacy:** messages in the conversation, and any calendar contents the agent reads (event
-  titles, times, locations, descriptions), are sent to the configured LLM provider. If that is a
+  titles, times, locations, descriptions), are sent to the configured LLM provider. The daily
+  agenda and `!cal agenda` do not involve the LLM and send nothing to it. If that is a
   concern, point the bot at a self-hosted model or a provider you trust.
 - **Credentials** (CalDAV password, LLM API key) are stored in the maubot instance config.
 - **Shared calendar:** anyone allowed by `allowed_users` or `min_power_level` in a room the bot has

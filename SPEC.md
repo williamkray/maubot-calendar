@@ -333,10 +333,130 @@ interactions per dollar. Pin a dated snapshot (`-0731`) for stable behavior and
 re-run the harness when changing models. Turn the harness into `tests/model_eval.py`
 in the repo, opt-in and needing an API key.
 
+## 10. v0.2: edit, delete, recurrence, reminders, daily agenda
+
+Same safety model: **every write goes through a confirmation card**. Contracts:
+`models.EventRef`, `EventChanges`, and the new `Proposal` fields; stubs in `ical.py`
+(`rrule_from_spec`, `describe_rrule`, `update_event`, `add_exdate`), `caldav.py`
+(`get`, `put_existing`, `delete`), and `agenda.py`.
+
+### 10.1 Event handles
+`find_events` results carry an `id`: the first 10 hex chars of sha1(href + "|" + occurrence
+start ISO). The service keeps an LRU map id → (EventRef, EventInstance), capped at 2000. The
+ids are deterministic, so the same event gets the same id across runs. An unknown id gives the
+tool error "unknown event id; search again with find_events".
+
+### 10.2 Tools
+- `find_events`: each item gains `id`, plus `recurrence` (human text from describe_rrule)
+  when recurring.
+- `propose_event`: adds `recurrence` (an object: freq, interval, by_weekday, by_monthday,
+  count, until) and `reminders_minutes` (≤ 3 ints, each 0..40320).
+- `propose_update(event_id, title?, start?, end?, duration_minutes?, all_day?, timezone?,
+  location?, description?)`:
+  - at least one change is required
+  - recurring targets are changed as a **whole series**, and the card says so
+  - for a recurring event, the model passes the new start/end of the listed occurrence; only
+    the time of day and duration may change (see 10.6)
+  - the same length limits and inclusive all-day end apply as for `propose_event`
+- `propose_delete(event_id, scope?)`:
+  - for recurring events `scope` is required ("occurrence" | "series"); without it, return
+    an error asking the model to clarify
+  - for non-recurring events scope is ignored
+- At proposal time the service fetches the resource (`caldav.get`) and stores `etag` (plus
+  the parsed master as `before`) on the Proposal. The 3-proposals-per-run cap covers all
+  three propose tools.
+
+### 10.3 Applying a confirmed proposal: `service.apply(proposal, confirmed_by) -> str`
+- **create:** as before; NewEvent carries rrule/reminders.
+- **update:** `get` the resource again; if the ETag differs from `proposal.etag`, raise
+  CalDAVError(412). Then `ical.update_event` and `put_existing(href, ics, proposal.etag)`.
+- **update, recurring series:** intra-day only (10.6). The master's DTSTART moves by
+  `EventChanges.shift` (wall clock, date never changes) and DTEND = DTSTART + `duration`;
+  EXDATE values and the RECURRENCE-ID of overrides shift by the same delta (a date-time UNTIL
+  moves too), so excluded/overridden occurrences stay so. `update_event` verifies the set of
+  occurrence days is unchanged and raises ValueError otherwise.
+- **delete series:** `delete(href, etag)`.
+- **delete occurrence:** `get`, then `ical.add_exdate`, then `put_existing`.
+- **ETag check:** `apply` re-GETs for update, delete-occurrence and (when the ETag is weak or
+  missing) delete-series. A strong ETag is compared as-is; with a weak/missing one the ETag
+  strings are compared if both exist, else sha256 of the body against `Proposal.ics_hash`
+  (captured at proposal time). A mismatch is CalDAVError(412).
+- **412 at any step:** the card says "⚠️ This event changed since I proposed this; ask me
+  again." and the proposal is dropped (no retry).
+- `X-MAUBOT-CREATED-BY` is written only on create. Edits don't touch it.
+
+### 10.4 Cards
+- **create:** adds a `🔁 every …` line (describe_rrule) and `⏰ 30 min before` lines.
+- **update:** title line `✏️ Edit: <old title>`, then the changed fields only, as
+  `old → new` (times rendered as in §3.3), plus "(entire series)" for recurring.
+- **delete:** `🗑 Delete: <title>` plus its time, and for recurring either "only Tue
+  2026-12-22" or "entire series (every …)".
+- **description:** an update shows the full new description; create cards clip at 300 chars with
+  "… (+N more chars)".
+- **no card imitation:** the system prompt and the on_propose tool note tell the model to answer
+  with ONE short sentence pointing to the card and never reproduce the card format. A 👍/❌ on a
+  non-card bot message in a thread with exactly one pending proposal gets a nudge ("Please react
+  on the proposal card above."), never a confirmation.
+- **final status lines:** "✅ Added/Updated/Deleted … by <name>".
+
+### 10.6 Edit limits (data safety)
+Production servers (SOGo) hold real calendars, so when in doubt an edit is refused with a tool
+error rather than risking a wrong write.
+- **D1 recurring series, intra-day only.** `propose_update` on a recurring target computes the
+  wall-clock `shift` (new start minus the listed occurrence, in the event's zone) and a new
+  `duration`; `EventChanges.start/end` are never set for recurring targets. Refused: a new start
+  on a different calendar date ("Moving a recurring series to a different day isn't
+  supported..."), a timezone change, an all-day <-> timed switch, any date/time change to an
+  all-day series. `ical.update_event` refuses absolute start/end/tzid/all_day changes on a
+  recurring master (ValueError), and RDATE series can't change time of day. The card shows
+  "09:00–09:30 → 09:30–10:15 (entire series, every …)".
+- **D1b shift refusals.** `ical.update_event` refuses a time shift (ValueError, surfaced as a tool
+  error by a dry run in `propose_update`) when the DTSTART is floating but an EXDATE/override
+  RECURRENCE-ID is zoned or UTC, or when any override has RECURRENCE-ID;RANGE=THISANDFUTURE.
+  An RRULE UNTIL moves only if it equals/follows the old start time of day and precedes the new one.
+- **D2 unresolvable TZID.** If a TZID of the master (DTSTART/DTEND/EXDATE/RDATE, or an
+  override's RECURRENCE-ID) can't be resolved by `tz.get_tz` or an embedded VTIMEZONE's
+  X-LIC-LOCATION (`ical.master_tz_status`), update and delete-occurrence are refused ("This
+  event uses a timezone I can't interpret ('<TZID>'), so I won't edit it..."). Deleting the whole
+  series is allowed. `update_event`/`add_exdate` raise ValueError instead of falling back to UTC.
+- **D3 overridden occurrences.** `EventInstance.recurrence_id` is the RECURRENCE-ID for an
+  override instance (`override=True`) and the instance's own start otherwise; it is the
+  `EventRef.occurrence` and part of the event id hash. Updating an override instance is refused
+  ("That occurrence was individually changed..."); deleting it adds an EXDATE at the original
+  slot and removes the override.
+- **D4 attendees.** Update and delete (any scope) are refused when the master or an override has
+  an ATTENDEE (`ical.has_attendees`): the server may send iTIP updates/cancellations.
+- **D5 fresh snapshot.** `service.load_target` always parses the snapshot from the freshly
+  fetched ics (the instance filling `ref.occurrence`). If the registry instance's summary/start/
+  end differ, it raises `StaleEventError` and the tool error says "That event changed since I
+  last looked; let me search again" (call find_events). Card "before" values come from the
+  fresh parse.
+- **Proposal cap** counts only successful proposals.
+
+### 10.5 Daily agenda
+Config:
+```yaml
+daily_agenda:
+  enabled: false
+  time: "07:30"   # calendar timezone
+  rooms: []       # room IDs the bot is in
+  include_empty: true
+```
+- A background task (started in start(), cancelled in stop()) checks every 60 s using
+  `agenda.is_due`. It posts `render_agenda` for today across all calendars as an m.notice
+  with empty m.mentions.
+- `last_posted` is tracked per room in memory, with a 30-minute grace window, so a restart
+  doesn't post late.
+- Validation: `enabled` is on only for boolean true or the strings "true"/"yes"; `rooms` must
+  be a list (anything else logs one warning and the tick is skipped). Each tick calls
+  `service.ensure_ready()` first and skips the tick if that fails.
+- `!cal agenda [today|tomorrow]` posts on demand in the current room (auth applies).
+- No LLM is involved, so nothing is sent to the provider.
+
 ## 8. Out of scope for v1 (v2 backlog, all wanted)
 
-Edit/delete events · create recurring events · invites/attendees and ICS
-attachments · reminders (VALARM) · daily agenda posts · parsing events from
+~~Edit/delete events · create recurring events~~ (v0.2) · invites/attendees and ICS
+attachments · ~~reminders (VALARM) · daily agenda posts~~ (v0.2) · parsing events from
 pasted emails/images · VTODO · per-user calendars/credentials · native
 Anthropic/Gemini adapters · persisting proposals in the DB.
 

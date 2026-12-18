@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Optional, Union
 
 DateOrDateTime = Union[date, datetime]
@@ -28,6 +28,11 @@ class EventInstance:
     recurring: bool = False
     href: Optional[str] = None
     calendar: str = ""          # Calendar.name
+    rrule: str = ""             # master's RRULE value (no "RRULE:" prefix) for recurring events
+    # The occurrence slot this instance fills: the RECURRENCE-ID value for an override instance,
+    # else its own start. Used as EventRef.occurrence and for the event id.
+    recurrence_id: Optional[DateOrDateTime] = None
+    override: bool = False      # True for an individually changed (RECURRENCE-ID) instance
 
 
 @dataclass
@@ -42,6 +47,40 @@ class NewEvent:
     location: str = ""
     description: str = ""
     created_by: str = ""        # mxid of the confirming user (X-MAUBOT-CREATED-BY)
+    rrule: Optional[str] = None # RRULE value without the "RRULE:" prefix (v0.2)
+    reminders: list[int] = field(default_factory=list)  # minutes before start -> VALARM DISPLAY (v0.2)
+
+
+@dataclass
+class EventRef:
+    """Points at an existing event on the server (v0.2)."""
+    calendar: str                               # Calendar.name
+    href: str                                   # absolute URL of the .ics resource
+    uid: str
+    occurrence: Optional[DateOrDateTime] = None # start of the specific instance, for recurring events
+    recurring: bool = False
+
+
+@dataclass
+class EventChanges:
+    """Edits to an existing event (v0.2). None = leave unchanged. For location/description,
+    "" means clear. Timed start/end are aware datetimes in tz.get_tz(tzid); all-day are dates
+    (end exclusive). If start changes and end is None, the original duration is preserved."""
+    title: Optional[str] = None
+    start: Optional[DateOrDateTime] = None
+    end: Optional[DateOrDateTime] = None
+    all_day: Optional[bool] = None
+    tzid: Optional[str] = None
+    location: Optional[str] = None
+    description: Optional[str] = None
+    # Recurring series only (instead of start/end): wall-clock delta applied to the master's
+    # DTSTART (time of day only; the master's date never changes) and the new event length.
+    shift: Optional[timedelta] = None
+    duration: Optional[timedelta] = None
+
+    def is_empty(self) -> bool:
+        return all(v is None for v in (self.title, self.start, self.end, self.all_day, self.tzid,
+                                       self.location, self.description, self.shift, self.duration))
 
 
 @dataclass
@@ -51,3 +90,12 @@ class Proposal:
     conflicts: list[EventInstance] = field(default_factory=list)
     requester: str = ""         # mxid of the user whose message produced it
     uid: str = ""               # iCalendar UID, generated once per proposal (idempotent retries)
+    # v0.2: edits and deletes. For action != "create", `event` holds the event AS IT WILL BE
+    # after the change (for update) or as it is now (for delete), so cards can render it.
+    action: str = "create"      # "create" | "update" | "delete"
+    target: Optional[EventRef] = None
+    before: Optional[EventInstance] = None      # snapshot shown on the card (update/delete)
+    changes: Optional[EventChanges] = None      # update only
+    scope: str = "series"       # recurring targets: "series" | "occurrence" (occurrence: delete only)
+    etag: Optional[str] = None  # ETag of the resource when proposed; writes use If-Match
+    ics_hash: Optional[str] = None  # sha256 of the resource body at proposal time (weak/no ETag)
