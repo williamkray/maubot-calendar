@@ -63,6 +63,7 @@ A user may chat with the bot **and** confirm proposals if either holds:
 1. their MXID fully matches a regex in `allowed_users` (`re.fullmatch`, so
    `'@.*:example\.org'` allows a whole homeserver; an empty list grants nobody via this rule), or
 2. their power level in that room is at least `min_power_level` (default 100, room admins).
+   Set `min_power_level: off` to disable this rule and rely on `allowed_users` alone.
 
 Everyone else gets one polite refusal per thread, and their reactions are ignored.
 
@@ -110,8 +111,11 @@ Commands require the same authorization as chatting.
   concern, point the bot at a self-hosted model or a provider you trust.
 - **Credentials** (CalDAV password, LLM API key) are stored in the maubot instance config.
 - **Shared calendar:** anyone allowed by `allowed_users` or `min_power_level` in a room the bot has
-  joined can read and write the configured calendar through it. Be careful which rooms you invite
-  it to, and keep `min_power_level` at admin level unless you mean otherwise.
+  joined can read and write the configured calendar through it. **Room creators are always
+  admins** (in room v12+ they have unlimited power), so with the power-level rule enabled, anyone
+  who can get the bot into a room they created can use your calendar. On a public or federated
+  homeserver, turn **autojoin off** for the bot's maubot client and invite it only to rooms you
+  trust, or set `min_power_level: off` and list users in `allowed_users`.
 - Pending proposals are in memory only. A user's identity is recorded in the event as
   `X-MAUBOT-CREATED-BY`.
 

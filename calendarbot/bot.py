@@ -134,6 +134,10 @@ class CalendarBot(Plugin):
     async def is_authorized(self, room_id: RoomID, mxid: UserID) -> bool:
         if self._user_allowed(mxid):
             return True
+        min_pl = self.config["min_power_level"]
+        if min_pl is None or min_pl is False or \
+                str(min_pl).strip().lower() in ("", "off", "none", "disabled", "false"):
+            return False  # power-level rule disabled: allowed_users only
         try:
             pl = await self.client.get_state_event(room_id, EventType.ROOM_POWER_LEVELS)
             try:  # room v12: creators have infinite power, which only the create event tells us
@@ -143,7 +147,7 @@ class CalendarBot(Plugin):
             except Exception as e:
                 self.log.debug("create event lookup failed in %s: %s", room_id, e)
                 level = pl.get_user_level(mxid)
-            return level >= int(self.config["min_power_level"])
+            return level >= int(min_pl)
         except Exception as e:
             self.log.debug("power level lookup failed in %s: %s", room_id, e)
             return False
