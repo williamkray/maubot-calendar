@@ -47,7 +47,7 @@ async def test_tick_disabled_string_does_nothing():
 
 async def test_tick_rooms_string_warns_and_skips():
     svc = Svc()
-    me = make_self({"enabled": True, "rooms": "!a:x"}, svc)
+    me = make_self({"enabled": True, "rooms": "!a:x", "time": "07:30"}, svc)
     await CalendarBot._agenda_tick(me)
     assert "rooms" in me._agenda_warned and svc.ready_calls == 0
 
@@ -177,3 +177,190 @@ def test_name_list_warns_on_ignored_values():
     assert _name_list({"a": 1}, L()) == [] and _name_list(7, L()) == []
     assert _name_list(["A", 3], L()) == ["A"]
     assert len(msgs) == 3
+
+
+# ------------------------------------------------------------------ multi-schedule tick
+
+from datetime import date, datetime, timedelta, timezone  # noqa: E402
+
+import calendarbot.bot as bot_mod  # noqa: E402
+from calendarbot import agenda as agenda_mod  # noqa: E402
+
+BOT = "@bot:x"
+
+
+class Clock:
+    now = None
+
+    @classmethod
+    def set(cls, dt):
+        cls.now = dt
+
+
+def fake_datetime(monkeypatch, tz):
+    class FakeDT(datetime):
+        @classmethod
+        def now(cls, t=None):
+            return Clock.now.astimezone(t) if t else Clock.now
+
+    monkeypatch.setattr(bot_mod, "datetime", FakeDT)
+
+
+class AgSvc:
+    def __init__(self, tz):
+        self.tz, self.windows = tz, []
+
+    async def ensure_ready(self):
+        pass
+
+    async def find_events(self, start, end):
+        self.windows.append(start.date())
+        return []
+
+
+def ag_self(cfg, tz, history=None):
+    svc = AgSvc(tz)
+    me = SimpleNamespace(config={"daily_agenda": cfg}, service=svc, _agenda_warned=set(),
+                         agenda_last_posted={}, log=logging.getLogger("t"), posted=[])
+    me._warn_once = lambda key, msg: me._agenda_warned.add(key)
+    me._truthy = CalendarBot._truthy
+    me._history = history or {}
+
+    async def post(room, day, events, include_empty, label=""):
+        rendered = agenda_mod.render_agenda(day, events, tz, include_empty, label)
+        if rendered:
+            me.posted.append((str(room), rendered[0].splitlines()[0]))
+        return rendered is not None
+
+    me._post_agenda = post
+
+    async def get_messages(room, direction, limit=50):
+        return SimpleNamespace(events=me._history.get(str(room), []))
+
+    async def decrypt(e):
+        return e
+
+    me.client = SimpleNamespace(mxid=BOT, get_messages=get_messages)
+    me._decrypt = decrypt
+    me._agenda_already_posted = lambda *a, **k: CalendarBot._agenda_already_posted(me, *a, **k)
+    return me
+
+
+def local(tz, y, mo, d, h, mi):
+    return datetime(y, mo, d, h, mi, tzinfo=tz)
+
+
+@pytest.fixture
+def tz():
+    from calendarbot import tz as tzmod
+    return tzmod.get_tz("America/Denver")
+
+
+CFG = {"enabled": True, "rooms": ["!a:x"],
+       "schedules": [{"time": "07:00", "day": "today"}, {"time": "20:00", "day": "tomorrow"}]}
+
+
+async def test_tick_two_schedules_post_once_each(monkeypatch, tz):
+    fake_datetime(monkeypatch, tz)
+    me = ag_self(dict(CFG), tz)
+    Clock.set(local(tz, 2026, 12, 18, 7, 5))
+    await CalendarBot._agenda_tick(me)
+    await CalendarBot._agenda_tick(me)
+    assert me.posted == [("!a:x", "📅 Agenda for Fri 2026-12-18")]
+    Clock.set(local(tz, 2026, 12, 18, 12, 0))
+    await CalendarBot._agenda_tick(me)
+    assert len(me.posted) == 1
+    Clock.set(local(tz, 2026, 12, 18, 20, 1))
+    await CalendarBot._agenda_tick(me)
+    await CalendarBot._agenda_tick(me)
+    assert me.posted[1:] == [("!a:x", "📅 Agenda for tomorrow, Sat 2026-12-19")]
+    assert me.service.windows == [date(2026, 12, 18), date(2026, 12, 19)]
+
+
+async def test_tick_fetches_each_target_once(monkeypatch, tz):
+    fake_datetime(monkeypatch, tz)
+    cfg = {"enabled": True, "rooms": ["!a:x"], "schedules": [
+        {"time": "07:00", "day": "tomorrow"}, {"time": "07:10", "day": "tomorrow"}]}
+    me = ag_self(cfg, tz)
+    Clock.set(local(tz, 2026, 12, 18, 7, 15))  # 07:00 and 07:10 are both in their windows
+    await CalendarBot._agenda_tick(me)
+    assert len(me.posted) == 2 and me.service.windows == [date(2026, 12, 19)]
+
+
+async def test_tick_per_entry_rooms(monkeypatch, tz):
+    fake_datetime(monkeypatch, tz)
+    cfg = {"enabled": True, "rooms": ["!a:x"], "schedules": [
+        {"time": "07:00", "day": "today"},
+        {"time": "07:00", "day": "tomorrow", "rooms": ["!b:x", "!c:x"]}]}
+    me = ag_self(cfg, tz)
+    Clock.set(local(tz, 2026, 12, 18, 7, 1))
+    await CalendarBot._agenda_tick(me)
+    assert [r for r, _ in me.posted] == ["!a:x", "!b:x", "!c:x"]
+
+
+async def test_tick_per_entry_include_empty(monkeypatch, tz):
+    fake_datetime(monkeypatch, tz)
+    cfg = {"enabled": True, "rooms": ["!a:x"], "include_empty": True,
+           "schedules": [{"time": "07:00", "include_empty": False}]}
+    me = ag_self(cfg, tz)
+    Clock.set(local(tz, 2026, 12, 18, 7, 1))
+    await CalendarBot._agenda_tick(me)
+    assert me.posted == [] and "07:00|today|!a:x" in me.agenda_last_posted
+
+
+async def test_tick_legacy_time_config(monkeypatch, tz):
+    fake_datetime(monkeypatch, tz)
+    me = ag_self({"enabled": True, "rooms": ["!a:x"], "time": "07:30"}, tz)
+    Clock.set(local(tz, 2026, 12, 18, 7, 31))
+    await CalendarBot._agenda_tick(me)
+    await CalendarBot._agenda_tick(me)
+    assert me.posted == [("!a:x", "📅 Agenda for Fri 2026-12-18")]
+
+
+async def test_tick_invalid_schedule_warns(monkeypatch, tz):
+    fake_datetime(monkeypatch, tz)
+    cfg = {"enabled": True, "rooms": ["!a:x"], "schedules": [{"time": "bogus"}]}
+    me = ag_self(cfg, tz)
+    Clock.set(local(tz, 2026, 12, 18, 7, 1))
+    await CalendarBot._agenda_tick(me)
+    assert any(k.startswith("sched:") for k in me._agenda_warned) and me.posted == []
+
+
+def msg(tz, when, body, sender=BOT):
+    return SimpleNamespace(sender=sender, content=SimpleNamespace(body=body),
+                           timestamp=int(when.timestamp() * 1000))
+
+
+async def test_history_ignores_previous_evenings_tomorrow_post(monkeypatch, tz):
+    fake_datetime(monkeypatch, tz)
+    prev = msg(tz, local(tz, 2026, 12, 17, 20, 0),
+               "📅 Agenda for tomorrow, Fri 2026-12-18\nNothing scheduled.")
+    me = ag_self({"enabled": True, "rooms": ["!a:x"], "schedules": [{"time": "07:30"}]}, tz,
+                 history={"!a:x": [prev]})
+    Clock.set(local(tz, 2026, 12, 18, 7, 35))  # restart after the evening post
+    await CalendarBot._agenda_tick(me)
+    assert me.posted == [("!a:x", "📅 Agenda for Fri 2026-12-18")]
+
+
+async def test_history_suppresses_same_day_duplicate(monkeypatch, tz):
+    fake_datetime(monkeypatch, tz)
+    dup = msg(tz, local(tz, 2026, 12, 18, 7, 30), "📅 Agenda for Fri 2026-12-18\nNothing scheduled.")
+    me = ag_self({"enabled": True, "rooms": ["!a:x"], "schedules": [{"time": "07:30"}]}, tz,
+                 history={"!a:x": [dup]})
+    Clock.set(local(tz, 2026, 12, 18, 7, 40))
+    await CalendarBot._agenda_tick(me)
+    assert me.posted == [] and "07:30|today|!a:x" in me.agenda_last_posted
+
+
+async def test_history_suppresses_tomorrow_duplicate_same_day(monkeypatch, tz):
+    fake_datetime(monkeypatch, tz)
+    dup = msg(tz, local(tz, 2026, 12, 18, 20, 0),
+              "📅 Agenda for tomorrow, Sat 2026-12-19\nNothing scheduled.")
+    other = msg(tz, local(tz, 2026, 12, 18, 20, 0), "📅 Agenda for tomorrow, Sat 2026-12-19",
+                sender="@someone:x")
+    me = ag_self({"enabled": True, "rooms": ["!a:x"],
+                  "schedules": [{"time": "20:00", "day": "tomorrow"}]}, tz,
+                 history={"!a:x": [other, dup]})
+    Clock.set(local(tz, 2026, 12, 18, 20, 10))
+    await CalendarBot._agenda_tick(me)
+    assert me.posted == []

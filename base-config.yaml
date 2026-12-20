@@ -88,18 +88,23 @@ organizer_email: ''
 # Display name shown to invitees (optional).
 organizer_name: ''
 
-# Daily agenda: post today's events (all calendars) to chosen rooms every morning.
+# Daily agenda: post today's or tomorrow's events (all calendars) to chosen rooms,
+# e.g. today's at 07:00 and tomorrow's at 20:00 the night before.
 # This is plain code: no LLM is involved, so nothing is sent to the model provider.
 # Changes here take effect without restarting the plugin.
 daily_agenda:
   enabled: false
-  # HH:MM in the calendar timezone. If the bot was down at that time and comes back
-  # more than 30 minutes later, that day's post is skipped.
-  time: "07:30"
   # Room IDs the bot has joined, e.g. ['!abc123:example.org'].
   rooms: []
   # Post "Nothing scheduled." on empty days. false = stay quiet on empty days.
   include_empty: true
+  # When to post. Each entry: time (HH:MM, calendar timezone) and day (today | tomorrow).
+  # Optional per-entry `rooms` / `include_empty` override the values above.
+  # If the bot was down at a scheduled time and comes back more than 30 minutes later,
+  # that post is skipped.
+  schedules:
+  - time: "07:30"
+    day: today
 
 # Extra instructions appended to the built-in system prompt.
 system_prompt_extra: ''

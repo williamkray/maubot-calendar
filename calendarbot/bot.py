@@ -610,8 +610,9 @@ class CalendarBot(Plugin):
             self._agenda_warned.add(key)
             self.log.warning("daily agenda: %s", msg)
 
-    async def _post_agenda(self, room_id: RoomID, day: date, events: list, include_empty: bool) -> bool:
-        rendered = agenda_mod.render_agenda(day, events, self.service.tz, include_empty)
+    async def _post_agenda(self, room_id: RoomID, day: date, events: list, include_empty: bool,
+                           label: str = "") -> bool:
+        rendered = agenda_mod.render_agenda(day, events, self.service.tz, include_empty, label)
         if rendered is None:
             return False
         plain, html = rendered
@@ -634,48 +635,72 @@ class CalendarBot(Plugin):
             self._warn_once("service", "calendar service not available; skipping")
             return
         self._agenda_warned.discard("service")
-        try:
-            at = agenda_mod.parse_time(str(cfg.get("time") or "07:30"))
-        except ValueError:
-            self._warn_once("time", f"invalid time {cfg.get('time')!r}; expected HH:MM")
+        schedules, warnings = agenda_mod.parse_schedules(cfg)
+        keys = {f"sched:{w}" for w in warnings}
+        for w in warnings:
+            self._warn_once(f"sched:{w}", w)
+        for k in [k for k in self._agenda_warned if k.startswith("sched:") and k not in keys]:
+            self._agenda_warned.discard(k)
+        if not schedules:
             return
-        self._agenda_warned.discard("time")
         raw_rooms = cfg.get("rooms") or []
         if not isinstance(raw_rooms, list):
             self._warn_once("rooms", f"rooms must be a list of room IDs, got {raw_rooms!r}; "
                                      "skipping")
             return
         self._agenda_warned.discard("rooms")
-        rooms = [str(r) for r in raw_rooms]
+        default_rooms = [str(r) for r in raw_rooms]
+        default_empty = cfg.get("include_empty", True)
+        default_empty = (self._truthy(default_empty) if isinstance(default_empty, str)
+                         else bool(default_empty))
         try:
             await service.ensure_ready()
         except Exception as e:
             self.log.warning("daily agenda: calendar not ready, skipping this tick: %s", e)
             return
         now = datetime.now(service.tz)
-        due = [r for r in rooms if agenda_mod.is_due(now, at, self.agenda_last_posted.get(r))]
         today = now.date()
-        # After a restart inside the grace window, last_posted is empty: check the room history
-        # so a plugin reload doesn't post the same agenda twice.
-        for r in list(due):
-            if r not in self.agenda_last_posted and await self._agenda_already_posted(r, today):
-                self.agenda_last_posted[r] = today
-                due.remove(r)
-        if not due:
-            return
-        events = await service.find_events(*agenda_mod.day_window(today, service.tz))
-        include_empty = cfg.get("include_empty", True)
-        for room in due:
+        fetched: dict[date, list] = {}
+        for sch in schedules:
+            target = today + timedelta(days=1) if sch.day == "tomorrow" else today
+            label = "tomorrow" if sch.day == "tomorrow" else ""
+            rooms = sch.rooms if sch.rooms is not None else default_rooms
+            include_empty = default_empty if sch.include_empty is None else sch.include_empty
+            due = []
+            for r in rooms:
+                key = f"{sch.key}|{r}"
+                if not agenda_mod.is_due(now, sch.time, self.agenda_last_posted.get(key)):
+                    continue
+                # After a restart inside the grace window the state is empty: check the room
+                # history so a plugin reload doesn't post the same agenda twice.
+                if key not in self.agenda_last_posted and await self._agenda_already_posted(
+                        r, target, today, label):
+                    self.agenda_last_posted[key] = today
+                    continue
+                due.append(r)
+            if not due:
+                continue
             try:
-                await self._post_agenda(RoomID(room), today, events,
-                                       self._truthy(include_empty) if isinstance(include_empty, str)
-                                       else bool(include_empty))
-                self.agenda_last_posted[room] = today  # also when skipped for being empty
+                if target not in fetched:
+                    fetched[target] = await service.find_events(
+                        *agenda_mod.day_window(target, service.tz))
             except Exception:
-                self.log.exception("daily agenda: posting to %s failed", room)
+                self.log.exception("daily agenda: fetching events for %s failed", target)
+                continue
+            for room in due:
+                try:
+                    await self._post_agenda(RoomID(room), target, fetched[target], include_empty,
+                                            label)
+                    self.agenda_last_posted[f"{sch.key}|{room}"] = today  # also when skipped (empty)
+                except Exception:
+                    self.log.exception("daily agenda: posting to %s failed", room)
 
-    async def _agenda_already_posted(self, room: str, day: date) -> bool:
-        header = f"📅 Agenda for {day.strftime('%a %Y-%m-%d')}"
+    async def _agenda_already_posted(self, room: str, target: date, today: date,
+                                     label: str = "") -> bool:
+        """True if the bot already posted the agenda for `target` in `room` on local date
+        `today`. The label ("tomorrow") is accepted for symmetry; both header formats match."""
+        day_s = target.strftime('%a %Y-%m-%d')
+        headers = (f"📅 Agenda for {day_s}", f"📅 Agenda for tomorrow, {day_s}")
         try:
             resp = await self.client.get_messages(RoomID(room), PaginationDirection.BACKWARD,
                                                   limit=50)
@@ -685,9 +710,13 @@ class CalendarBot(Plugin):
         for evt in resp.events:
             if evt.sender != self.client.mxid:
                 continue
+            # The 20:00 "tomorrow" post on D has the same header as the 07:30 post on D+1.
+            ts = getattr(evt, "timestamp", None)
+            if ts is None or datetime.fromtimestamp(ts / 1000, self.service.tz).date() != today:
+                continue
             evt = await self._decrypt(evt)
             body = getattr(getattr(evt, "content", None), "body", None) or ""
-            if body.startswith(header):
+            if body.startswith(headers):
                 return True
         return False
 
@@ -794,7 +823,8 @@ class CalendarBot(Plugin):
             if which == "tomorrow":
                 day += timedelta(days=1)
             events = await self.service.find_events(*agenda_mod.day_window(day, self.service.tz))
-            if not await self._post_agenda(evt.room_id, day, events, True):
+            if not await self._post_agenda(evt.room_id, day, events, True,
+                                           "tomorrow" if which == "tomorrow" else ""):
                 await self._cmd(evt, "Nothing scheduled.")
         except CalDAVError as e:
             await self._cmd(evt, f"Calendar error: {e}")

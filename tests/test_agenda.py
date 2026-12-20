@@ -203,3 +203,66 @@ def test_render_multi_day_all_day_shows_range():
     ev = _allday("Conference", date(2026, 12, 16), date(2026, 12, 19))
     plain, _ = render_agenda(DAY, [ev], DEN)
     assert "all day 2026-12-16–2026-12-18 Conference" in plain
+
+
+# parse_schedules / label
+
+from calendarbot.agenda import MAX_SCHEDULES, Schedule, parse_schedules  # noqa: E402
+
+
+def test_parse_schedules_valid_and_overrides():
+    out, warn = parse_schedules({"schedules": [
+        {"time": "07:00", "day": "Today"},
+        {"time": "20:00", "day": "TOMORROW", "rooms": ["!a:x"], "include_empty": False},
+        {"time": "21:00"},
+    ]})
+    assert warn == []
+    assert out == [Schedule(time(7, 0), "today"),
+                   Schedule(time(20, 0), "tomorrow", ["!a:x"], False),
+                   Schedule(time(21, 0), "today")]
+
+
+def test_parse_schedules_legacy_time():
+    for cfg in ({"time": "07:45"}, {"time": "07:45", "schedules": None},
+                {"time": "07:45", "schedules": []}):
+        assert parse_schedules(cfg) == ([Schedule(time(7, 45), "today")], [])
+    assert parse_schedules({}) == ([Schedule(time(7, 30), "today")], [])
+
+
+def test_parse_schedules_wins_over_time():
+    out, _ = parse_schedules({"time": "07:45", "schedules": [{"time": "20:00", "day": "tomorrow"}]})
+    assert out == [Schedule(time(20, 0), "tomorrow")]
+
+
+def test_parse_schedules_invalid_entries_skipped():
+    out, warn = parse_schedules({"schedules": [
+        "nope", {"time": "25:00"}, {"day": "today"}, {"time": "07:00", "day": "yesterday"},
+        {"time": "07:00", "rooms": "!a:x"}, {"time": "08:00"}]})
+    assert out == [Schedule(time(8, 0), "today")]
+    assert len(warn) == 5
+    out, warn = parse_schedules({"schedules": "07:00"})
+    assert out == [] and len(warn) == 1
+
+
+def test_parse_schedules_dedupe_and_cap():
+    out, warn = parse_schedules({"schedules": [{"time": "7:00"}, {"time": "07:00", "day": "today"},
+                                               {"time": "07:00", "day": "tomorrow"}]})
+    assert len(out) == 2 and warn == []
+    many = [{"time": f"{h:02d}:00"} for h in range(MAX_SCHEDULES + 3)]
+    out, warn = parse_schedules({"schedules": many})
+    assert len(out) == MAX_SCHEDULES and len(warn) == 1
+
+
+def test_render_agenda_label():
+    plain, h = render_agenda(date(2026, 12, 19), [], DEN, label="tomorrow")
+    assert plain.startswith("📅 Agenda for tomorrow, Sat 2026-12-19\n")
+    assert "tomorrow" in h
+    assert render_agenda(date(2026, 12, 19), [], DEN)[0].startswith("📅 Agenda for Sat 2026-12-19")
+
+
+def test_parse_schedules_legacy_default_time():
+    from calendarbot.agenda import parse_schedules
+    s, w = parse_schedules({"enabled": True})
+    assert [(x.time.strftime("%H:%M"), x.day) for x in s] == [("07:30", "today")] and not w
+    s, w = parse_schedules({"enabled": True, "schedules": []})
+    assert s == []

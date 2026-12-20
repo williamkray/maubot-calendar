@@ -463,18 +463,35 @@ Config:
 ```yaml
 daily_agenda:
   enabled: false
-  time: "07:30"   # calendar timezone
-  rooms: []       # room IDs the bot is in
+  rooms: []            # room IDs the bot is in
   include_empty: true
+  schedules:           # v0.4.1; each: time (HH:MM, calendar tz), day (today|tomorrow)
+  - time: "07:30"
+    day: today         # optional per-entry `rooms` / `include_empty` override the above
 ```
 - A background task (started in start(), cancelled in stop()) checks every 60 s using
-  `agenda.is_due`. It posts `render_agenda` for today across all calendars as an m.notice
-  with empty m.mentions.
-- `last_posted` is tracked per room in memory, with a 30-minute grace window, so a restart
-  doesn't post late.
+  `agenda.is_due`. For each schedule it posts `render_agenda` for its target day across all
+  calendars as an m.notice with empty m.mentions. Target = local date (`today`) or local date + 1
+  (`tomorrow`); each distinct target day is fetched once per tick.
+- `agenda.parse_schedules(cfg) -> (list[Schedule], warnings)` runs every tick (hot reload).
+  `day` is case-insensitive, default `today`. Invalid entries (non-dict, bad time, unknown day,
+  non-list rooms) are skipped with a warning (logged once via `_warn_once`, key `sched:<msg>`).
+  Identical (time, day) entries are deduped; at most 8 are kept (warning).
+- **Back-compat:** if `schedules` is missing, null or empty and the old `time` key is present, it
+  behaves as `[{time: <time>, day: today}]`. If both are present, `schedules` wins.
+- **Due keys:** `agenda_last_posted` is in memory, keyed `"HH:MM|day|room"`, valued with the local
+  posting date (what `is_due` compares), with a 30-minute grace window so a restart doesn't post
+  late. A today and a tomorrow schedule at different times each post once per day.
+- **History rule** (`_agenda_already_posted`, used after a restart when no state exists): the
+  bot's recent message counts only if its body starts with `📅 Agenda for <target day>` or
+  `📅 Agenda for tomorrow, <target day>` AND it was sent on the current local date. Without the
+  date check the 20:00 "tomorrow" post on D would suppress the 07:30 "today" post on D+1.
+- Header: today's is `📅 Agenda for Thu 2026-12-17`; tomorrow's (schedules and
+  `!cal agenda tomorrow`) is `📅 Agenda for tomorrow, Fri 2026-12-18` (`render_agenda(label=)`).
 - Validation: `enabled` is on only for boolean true or the strings "true"/"yes"; `rooms` must
   be a list (anything else logs one warning and the tick is skipped). Each tick calls
-  `service.ensure_ready()` first and skips the tick if that fails.
+  `service.ensure_ready()` first and skips the tick if that fails. A per-room failure is logged
+  and the others continue.
 - `!cal agenda [today|tomorrow]` posts on demand in the current room (auth applies).
 - No LLM is involved, so nothing is sent to the provider.
 

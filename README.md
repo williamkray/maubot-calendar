@@ -127,18 +127,26 @@ alice:  take bob@example.com off the planning meeting
 
 ## Daily agenda
 
-The bot can post each morning's events (all calendars) as a notice to chosen rooms:
+The bot can post today's or tomorrow's events (all calendars) as a notice to chosen rooms, at one
+or more times a day:
 
 ```yaml
 daily_agenda:
   enabled: true
-  time: "07:30"                       # in the calendar timezone
   rooms: ['!abc123:example.org']      # rooms the bot has joined
   include_empty: true                 # also post "Nothing scheduled."
+  schedules:                          # time is in the calendar timezone
+  - time: "07:00"
+    day: today
+  - time: "20:00"
+    day: tomorrow                     # posted the evening before
+    # rooms / include_empty here override the values above for this entry
 ```
 
+Configs from before v0.4.1 with a single `time: "07:30"` keep working (as a `today` schedule).
+
 It is plain code and **never sends anything to the LLM provider**. It is posted once per day per
-room, only within 30 minutes after `time` (a bot that was down longer skips that day), and never
+room and schedule, only within 30 minutes after its `time` (a bot that was down longer skips that day), and never
 pings anyone. Config changes apply without a restart. `!cal agenda [today|tomorrow]` posts the
 same agenda on demand in the current room.
 
