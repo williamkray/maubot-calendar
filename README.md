@@ -1,3 +1,5 @@
+> **This project has moved.** Its home is now <https://git.mssj.me/jobmachine/maubot-calendar>. This GitHub repository is a mirror of that one; please go there for the latest code and releases.
+
 # Calendar Agent
 
 A [maubot](https://github.com/maubot/maubot) plugin (`org.jobmachine.calendaragent`) that puts
