@@ -342,3 +342,59 @@ def test_conflict_line_same_name_different_calendar_by_url():
     assert "(on Work)" in _conflict_line(c, tgt)
     c.calendar_url = "http://h/u/a/"
     assert "(on " not in _conflict_line(c, tgt)
+
+
+# ------------------------------------------------------------------ render_done
+
+def _before(**kw):
+    kw.setdefault("summary", "Standup")
+    return EventInstance("u", start=datetime(2026, 12, 22, 9, tzinfo=DEN),
+                         end=datetime(2026, 12, 22, 10, tzinfo=DEN), **kw)
+
+
+def test_done_create():
+    from calendarbot.cards import render_done
+    plain, html = render_done(prop(timed(DEN, "America/Denver")), "America/Denver")
+    assert plain == '✅ Added "Dentist" — Tue 2026-12-22 15:00–16:00 (America/Denver) → Personal'
+    assert html == plain.replace('"', "&quot;")
+
+
+def test_done_update_with_and_without_time():
+    from calendarbot.cards import render_done
+    ev = timed(DEN, "America/Denver")
+    p = Proposal(event=ev, calendar=CAL, action="update", before=_before(),
+                 changes=EventChanges(location="Room 2"))
+    assert render_done(p, "America/Denver")[0] == '✅ Updated "Standup"'
+    p.changes = EventChanges(start=ev.start)
+    assert render_done(p, "America/Denver")[0] == \
+        '✅ Updated "Standup" — Tue 2026-12-22 15:00–16:00 (America/Denver)'
+
+
+def test_done_delete_and_occurrence():
+    from calendarbot.cards import render_done
+    from calendarbot.models import EventRef
+    ev = timed(DEN, "America/Denver")
+    p = Proposal(event=ev, calendar=CAL, action="delete", before=_before())
+    assert render_done(p, "America/Denver")[0] == '🗑 Deleted "Standup"'
+    p = Proposal(event=ev, calendar=CAL, action="delete", before=_before(recurring=True),
+                 target=EventRef("Personal", "h", "u", recurring=True), scope="occurrence")
+    assert render_done(p, "America/Denver")[0] == '🗑 Deleted this occurrence of "Standup"'
+    p.scope = "series"
+    assert render_done(p, "America/Denver")[0] == '🗑 Deleted "Standup"'
+
+
+def test_done_error_truncation_and_escaping():
+    from calendarbot.cards import render_done
+    ev = timed(DEN, "America/Denver")
+    ev.title = "<b>" + "x" * 300
+    ev.description = "SECRET"
+    plain, html = render_done(prop(ev), "America/Denver", ok=False, error="bad\n" + "e" * 400)
+    assert plain.startswith('⚠️ Couldn\'t add "<b>xxx')
+    assert "…" in plain and "\n" not in plain and "SECRET" not in plain
+    assert "<b>" not in html and "&lt;b&gt;" in html
+    title = plain.split('"')[1]
+    assert len(title) == 101
+    assert len(plain.split('": ')[1]) == 201
+    p = Proposal(event=ev, calendar=CAL, action="delete", before=_before())
+    assert render_done(p, "America/Denver", ok=False, error="x")[0] == \
+        '⚠️ Couldn\'t delete "Standup": x'

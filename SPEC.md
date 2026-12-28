@@ -131,6 +131,10 @@ Validation in `propose_event`:
   that thread.
 - If the PUT fails, edit the card to show the error and keep the proposal so the
   user can retry.
+- Card edits are easy to miss (no new event), so after a confirmed proposal is applied (or fails, non-412) the bot
+  also sends one short `m.notice` follow-up (`cards.render_done`) in the card's thread, or as a
+  reply to the card when there is no thread. Not sent for cancel, expiry or the stale (412) path.
+  A failure to send it is logged and ignored.
 - Patterns taken from `../maubot-communitybot`'s RSVP handling:
   - ignore the bot's own reactions, since it seeds the buttons
   - match reaction keys both with and without the U+FE0F variation selector
@@ -253,7 +257,7 @@ backends:
     type: openai_compat
     base_url: https://inference.do-ai.run/v1
     api_key: CHANGEME
-    model: deepseek-v4-flash-0731   # see §7.1; must support tool calling
+    model: deepseek-v4.1-flash-1214   # see §7.1; must support tool calling
     temperature: 0.2
     max_tokens:
 
@@ -319,7 +323,7 @@ Plus a tool-result round trip.
 
 | model | $/1M in / out | score | p50 | notes |
 |---|---|---|---|---|
-| **deepseek-v4-flash-0731** | 0.14 / 0.28 | **25/25** | 1.1s | **default.** Cheapest output, perfect run |
+| **deepseek-v4.1-flash-1214** | n/a | re-verify | n/a | **default** since v0.4.2. The original 0731 benchmark row is retired (model removed from DO) |
 | glm-5.3-flash | 0.15 / 0.50 | 22/25* | 1.2s | *the 3 "misses" were `find_events` + `propose_event` in parallel to check conflicts, which is fine. Good alternate |
 | minimax-m3.1-flash | 0.15 / 0.60 | 23/25 | 1.3s | one all-day off by one day |
 | openai-gpt-oss-120b | 0.10 / 0.70 | 23/25 | 3.2s | asked about wrong weekdays (hallucinated "Tue Dec 19") |
@@ -605,7 +609,7 @@ Anthropic/Gemini adapters · persisting proposals in the DB.
 ## 9. Remaining open questions
 
 Resolved (2026-12-17): plugin ID `org.jobmachine.calendaragent` / "Calendar Agent";
-`min_power_level` configurable, default 100; default model `deepseek-v4-flash-0731`;
+`min_power_level` configurable, default 100; default model `deepseek-v4.1-flash-1214`;
 Radicale self-contained in this repo.
 
 Still to verify during implementation: does SOGo expose `C:calendar-timezone`?

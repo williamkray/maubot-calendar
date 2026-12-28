@@ -362,3 +362,42 @@ def render_card_final(proposal: Proposal, status_line: str, cal_tz_name: str = "
                       organizer=None, verified: bool = True) -> tuple[str, str]:
     """Card text after confirm/cancel/expiry/error: no footer, status line at the end."""
     return _render(proposal, cal_tz_name, status_line, organizer, verified)
+
+
+MAX_DONE_TITLE = 100
+MAX_DONE_ERROR = 200
+
+
+def _cap(text: str, limit: int) -> str:
+    text = " ".join((text or "").split())
+    return text[:limit].rstrip() + "…" if len(text) > limit else text
+
+
+def render_done(proposal: Proposal, cal_tz_name: str, ok: bool = True, error: str = ""
+                ) -> tuple[str, str]:
+    """One short follow-up line after a confirmed proposal was applied (ok) or failed.
+    Never includes description or attendee text."""
+    p, b = proposal, proposal.before
+    if p.action in ("update", "delete") and b is not None:
+        title = b.summary
+    else:
+        title = p.event.title
+    title = _cap(title, MAX_DONE_TITLE)
+    if not ok:
+        verb = p.action if p.action in ("update", "delete") else "add"
+        err = _cap(error, MAX_DONE_ERROR)
+        plain = f"⚠️ Couldn't {verb} \"{title}\": {err}"
+        return plain, escape(plain)
+    if p.action == "update":
+        plain = f'✅ Updated "{title}"'
+        if p.changes is not None and p.changes.start is not None:
+            plain += f" — {_when(p, cal_tz_name)}"
+    elif p.action == "delete":
+        recurring = bool(p.target and p.target.recurring) or bool(b and b.recurring)
+        if recurring and p.scope == "occurrence":
+            plain = f'🗑 Deleted this occurrence of "{title}"'
+        else:
+            plain = f'🗑 Deleted "{title}"'
+    else:
+        plain = f'✅ Added "{title}" — {_when(p, cal_tz_name)} → {p.calendar.name}'
+    return plain, escape(plain)

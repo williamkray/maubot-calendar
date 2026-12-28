@@ -21,7 +21,8 @@ from mautrix.util.config import BaseProxyConfig, ConfigUpdateHelper
 from . import agenda as agenda_mod
 from . import agent as agent_mod
 from .caldav import CalDAVClient, CalDAVError
-from .cards import mention_regex, normalize_reaction, parse_yes_no, render_card, render_card_final
+from .cards import (mention_regex, normalize_reaction, parse_yes_no, render_card, render_card_final,
+                    render_done)
 from .llm import LLMError, ToolsUnsupportedError, make_backend
 from .models import Proposal
 from .service import CalDAVCalendarService, calendar_slug
@@ -372,6 +373,23 @@ class CalendarBot(Plugin):
         except Exception as e:
             self.log.warning("could not edit card %s: %s", p.card_event_id, e)
 
+    async def _confirm_followup(self, p: Pending, render) -> None:
+        """Separate, visible message after a confirmed proposal (a card edit is easy to miss).
+        It is an m.notice like every bot message, so default push rules won't notify for it.
+        `render` is a zero-arg callable returning (plain, html); rendering and sending are both
+        inside the try, so a failure here is logged and never raises."""
+        try:
+            plain, html = render()
+            content = self._notice(plain, html)
+            if p.thread_root:
+                content.set_thread_parent(p.thread_root)
+            else:
+                content.set_reply(p.card_event_id)
+            await self.client.send_message(p.room_id, content)
+        except Exception as e:
+            self.log.warning("could not send confirmation follow-up for %s: %s",
+                             p.card_event_id, e)
+
     async def _finish_card(self, p: Pending, status: str) -> None:
         plain, html = render_card_final(p.proposal, status, self.service.tz_name,
                                          self.service.organizer, self.service.organizer_verified)
@@ -521,11 +539,14 @@ class CalendarBot(Plugin):
             return
         who = await self._display(sender)
         await self._finish_card(p, f"{self._done_status(prop)} by {who}")
+        await self._confirm_followup(p, lambda: render_done(prop, self.service.tz_name))
 
     async def _apply_failed(self, card_id: EventID, p: Pending, e: Exception) -> None:
         self.pending[card_id] = p
         self.log.warning("applying proposal failed: %s", e)
         await self._finish_card(p, f"⚠️ Failed: {e} — remove and re-add 👍, react ✅, or reply 'yes' to retry")
+        await self._confirm_followup(p, lambda: render_done(
+            p.proposal, self.service.tz_name, ok=False, error=str(e)))
 
     @staticmethod
     def _done_status(prop: Proposal) -> str:

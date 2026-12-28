@@ -364,3 +364,104 @@ async def test_history_suppresses_tomorrow_duplicate_same_day(monkeypatch, tz):
     Clock.set(local(tz, 2026, 12, 18, 20, 10))
     await CalendarBot._agenda_tick(me)
     assert me.posted == []
+
+
+# ------------------------------------------------------------------ confirmation follow-up
+
+from datetime import datetime, timezone
+
+from calendarbot.models import Calendar, NewEvent
+
+
+def decide_self(apply_exc=None, send_fail=False, thread="$root"):
+    sent = []
+
+    async def send_message(room, content):
+        if send_fail and content.get_edit() is None:
+            raise RuntimeError("boom")
+        sent.append(content)
+
+    async def apply(prop, confirmed_by):
+        if apply_exc:
+            raise apply_exc
+        return "ok"
+
+    async def display(sender):
+        return "Alice"
+
+    ev = NewEvent("Dentist", datetime(2026, 12, 22, 15, tzinfo=timezone.utc),
+                  datetime(2026, 12, 22, 16, tzinfo=timezone.utc), tzid="UTC")
+    p = Pending(Proposal(event=ev, calendar=Calendar("u", "Personal")), "!r:x", thread, "$card")
+    me = SimpleNamespace(
+        client=SimpleNamespace(send_message=send_message),
+        service=SimpleNamespace(apply=apply, tz_name="UTC", organizer=None, organizer_verified=True),
+        pending={"$card": p}, log=logging.getLogger("t"), sent=sent, _display=display)
+    for n in ("_finish_card", "_edit_card", "_confirm_followup", "_apply_failed", "_done_status"):
+        setattr(me, n, getattr(CalendarBot, n).__get__(me) if n != "_done_status"
+                else CalendarBot._done_status)
+    me._notice = CalendarBot._notice
+    return me
+
+
+def _is_edit(c):
+    return c.get_edit() is not None
+
+
+async def test_confirm_sends_edit_and_one_threaded_followup():
+    me = decide_self()
+    await CalendarBot._decide(me, "$card", "confirm", "@u:x")
+    await CalendarBot._decide(me, "$card", "confirm", "@u:x")  # double confirm
+    edits = [c for c in me.sent if _is_edit(c)]
+    follow = [c for c in me.sent if not _is_edit(c)]
+    assert len(edits) == 1 and len(follow) == 1
+    assert follow[0].body.startswith('✅ Added "Dentist"') and follow[0].msgtype.value == "m.notice"
+    assert follow[0].get_thread_parent() == "$root" and follow[0]["m.mentions"] == {}
+
+
+async def test_confirm_without_thread_replies_to_card():
+    me = decide_self(thread=None)
+    await CalendarBot._decide(me, "$card", "confirm", "@u:x")
+    follow = [c for c in me.sent if not _is_edit(c)]
+    assert len(follow) == 1 and follow[0].get_reply_to() == "$card"
+
+
+async def test_cancel_sends_no_followup():
+    me = decide_self()
+    await CalendarBot._decide(me, "$card", "cancel", "@u:x")
+    assert len(me.sent) == 1 and _is_edit(me.sent[0])
+
+
+async def test_apply_failure_sends_failure_followup_and_keeps_pending():
+    me = decide_self(apply_exc=RuntimeError("server down"))
+    await CalendarBot._decide(me, "$card", "confirm", "@u:x")
+    follow = [c for c in me.sent if not _is_edit(c)]
+    assert len(follow) == 1 and follow[0].body == '⚠️ Couldn\'t add "Dentist": server down'
+    assert "$card" in me.pending
+
+
+async def test_stale_412_sends_no_followup():
+    from calendarbot.caldav import CalDAVError
+    try:
+        exc = CalDAVError("stale", 412)
+    except TypeError:
+        exc = CalDAVError(412, "stale")
+    me = decide_self(apply_exc=exc)
+    await CalendarBot._decide(me, "$card", "confirm", "@u:x")
+    assert len(me.sent) == 1 and _is_edit(me.sent[0])
+
+
+async def test_followup_send_failure_does_not_raise():
+    me = decide_self(send_fail=True)
+    await CalendarBot._decide(me, "$card", "confirm", "@u:x")
+    assert [c for c in me.sent if not _is_edit(c)] == []
+
+
+async def test_followup_render_failure_does_not_raise(monkeypatch):
+    import calendarbot.bot as botmod
+
+    def boom(*a, **k):
+        raise RuntimeError("render failed")
+    monkeypatch.setattr(botmod, "render_done", boom)
+    me = decide_self()
+    await CalendarBot._decide(me, "$card", "confirm", "@u:x")
+    assert [c for c in me.sent if not _is_edit(c)] == []

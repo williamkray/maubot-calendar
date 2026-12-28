@@ -16,7 +16,7 @@ from calendarbot.tz import get_tz
 pytestmark = [pytest.mark.live,
               pytest.mark.skipif(not os.environ.get("DO_API_KEY"), reason="DO_API_KEY not set")]
 
-MODEL = os.environ.get("EVAL_MODEL", "deepseek-v4-flash-0731")
+MODEL = os.environ.get("EVAL_MODEL", "deepseek-v4.1-flash-1214")
 DEN = get_tz("America/Denver")
 NOW = datetime(2026, 12, 17, 16, 15, tzinfo=DEN)
 CAL = Calendar("https://x/p/", "Personal")

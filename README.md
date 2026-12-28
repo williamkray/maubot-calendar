@@ -28,6 +28,7 @@ bot:    Tomorrow (Fri 2026-12-18) you have Standup at 09:30 and Pottery at 18:00
 - Understands per-event timezones ("flight lands 14:00 Tokyo time") and all-day events.
 - The proposal card shows the weekday next to the date, the timezone, and any conflicts.
 - Confirm with 👍 (also ✅ ✔ 👌) or reply `yes`; cancel with ❌ (also 👎 🚫) or reply `no`.
+- After a confirmed change is applied, the bot posts a short follow-up message (a card edit alone is easy to miss).
 - Edits, deletes, recurring events and reminders (below), plus an optional daily agenda post.
 - Attendees and invitations (below).
 
@@ -210,7 +211,7 @@ lookup, foreign timezone, all-day, ambiguous request that must not propose):
 
 | model | score | notes |
 |---|---|---|
-| `deepseek-v4-flash-0731` | 25/25 | default; cheapest output, about $0.0006 per interaction |
+| `deepseek-v4.1-flash-1214` | see note | default (replaces the retired `deepseek-v4-flash-0731`); re-run `scripts/test.sh -m live` after any model change |
 | `glm-5.3-flash` | 22/25 | good alternate; its "misses" were harmless parallel tool calls |
 | `minimax-m3.1-flash` | 23/25 | one all-day off-by-one |
 | `openai-gpt-oss-120b` | 23/25 | hallucinated weekdays |

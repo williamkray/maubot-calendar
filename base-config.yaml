@@ -47,7 +47,7 @@ backends:
     base_url: https://inference.do-ai.run/v1
     api_key: CHANGEME
     # Pin a dated snapshot for stable behavior. Benchmarked default.
-    model: deepseek-v4-flash-0731
+    model: deepseek-v4.1-flash-1214
     # Good alternative: model: glm-5.3-flash
     temperature: 0.2
     # Leave blank for the provider default.
