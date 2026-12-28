@@ -26,7 +26,10 @@ jobs:
           echo /tmp/venv/bin >> "$GITHUB_PATH"
 
       # Unit tests need no network; integration/live tests are skipped (no Radicale / API key).
+      # PYTHONDONTWRITEBYTECODE: keep __pycache__ (.pyc) out of the tree, or `mbc build` packs it.
       - name: Unit tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
         run: python -m pytest -q -p no:cacheprovider
 
       - name: Check tag matches maubot.yaml version
